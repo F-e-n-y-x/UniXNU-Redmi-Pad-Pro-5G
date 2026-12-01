@@ -47,6 +47,18 @@ com.apple.xpc.launchd: (system/com.apple.syslogd [4]) service state: running
 
 ## Progress
 
+### Update 2026-12-01
+
+![macOS 27.3 desktop with correct Dock icons (USB fullshot, 2026-11-30)](docs/img/desktop-k13-2026-11-30.jpg)
+
+- **Dock and app icons fixed:** the GPU's macrotile channel mode (`RBBM_NC_MODE_CNTL`) now matches what Turnip uses. Before/after and the cause are in [docs/FIXES.md](docs/FIXES.md).
+- **Freezes and the process storm are gone** with the current kernel (known-good display code, see FIXES.md).
+- **USB is USB 2 only** on this tablet (SuperSpeed lanes not wired; tested with the USB 3 PHY enabled).
+- Required: keep `-timesync_bringup` on the kernel command line (1000-byte limit).
+- Open: slow app launch (two 64 MiB GPU buffers per app), `iconservicesagent` crash, CPU idle (battery), rotation/touch. Causes and next steps for each: [docs/FIXES.md](docs/FIXES.md).
+
+### Status table
+
 | Stage | Status |
 |---|---|
 | Kernel (plain arm64 XNU 12377, 4 KiB pages, PAC rewritten out of the kernel collection) | ✅ boots |
@@ -138,6 +150,7 @@ contributes are in [docs/macos-ports-survey.md](docs/macos-ports-survey.md). In 
 
 | Doc | What it covers |
 |---|---|
+| [docs/FIXES.md](docs/FIXES.md) | **Start here:** every known problem with its cause, the fix (file and boot-arg) and how it was verified; open issues with next steps |
 | [docs/first-boot.md](docs/first-boot.md) | The boot log: every boot (RAM 1–8, UFS 1–17), what it showed, the cause and the fix |
 | [docs/next-steps.md](docs/next-steps.md) | Prioritized roadmap from "launchd runs" to "desktop on screen", with the source of each fix |
 | [docs/macos-ports-survey.md](docs/macos-ports-survey.md) | Other macOS-on-ARM / UniXNU ports and what each one contributes here |

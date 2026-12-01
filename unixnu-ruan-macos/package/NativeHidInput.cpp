@@ -13,6 +13,7 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSIterator.h>
+extern "C" volatile uint32_t native_legacy_rotate __attribute__((weak_import));
 extern "C" void native_hid_input_observed(unsigned,int);
 extern "C" void native_hid_live_checkpoint(IOService *);
 extern "C" bool native_hid_input_requested(void);
@@ -238,7 +239,15 @@ class NativeHidInput : public IOHIDDevice {
     // Pointer mode (UkeTouchPointer::deliver): finger 0 moves the pointer and holds button 1; the lift resends the last position with
     // button 1 up. shortcut: finger 0 is the producer's first down slot, so lifting it while another stays jumps to that one; track by id if it matters.
     void pointerSend(unsigned count,const int *xs,const int *ys) {
-        if(count){prevX[0]=(int)transformCoordinate(xs[0],30480);prevY[0]=(int)transformCoordinate(ys[0],20320);}
+        if(count){
+            int px=(int)transformCoordinate(xs[0],30480),py=(int)transformCoordinate(ys[0],20320);
+            // The display rotation (fb-rotate / NativeLegacyDisplay live rotate), as RuanTouch.c touch_orient: 1 = swap then mirror Y,
+            // 3 = swap then mirror X, 2 = both mirrored. Without it a landscape desktop got portrait touches.
+            static int bootRotate=-1;if(bootRotate<0){unsigned v=0;PE_parse_boot_argn("fb-rotate",&v,sizeof(v));bootRotate=(int)v;}
+            const unsigned r=&native_legacy_rotate?native_legacy_rotate:(unsigned)bootRotate;
+            if(r==1){const int t=px;px=py;py=32767-t;} else if(r==3){const int t=px;px=32767-py;py=t;} else if(r==2){px=32767-px;py=32767-py;}
+            prevX[0]=px;prevY[0]=py;
+        }
         else if(!pointerDown)return;
         pointerDown=count!=0;
         unsigned char report[5]={(unsigned char)(pointerDown?1:0),(unsigned char)prevX[0],(unsigned char)(prevX[0]>>8),

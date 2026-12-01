@@ -80,6 +80,7 @@
 #define RUAN_UCHE_CACHE_WAYS                0x00e17u
 #define RUAN_UCHE_CLIENT_PF                 0x00e19u
 #define RUAN_UCHE_CMDQ_CONFIG               0x00e3cu
+#define RUAN_RBBM_NC_MODE_CNTL              0x00534u   /* A7XX: bit 0 = 8-channel macrotile (Turnip macrotile_mode) */
 #define RUAN_RB_NC_MODE_CNTL                0x08e08u
 #define RUAN_TPL1_NC_MODE_CNTL              0x0b604u
 #define RUAN_SP_NC_MODE_CNTL                0x0ae02u
