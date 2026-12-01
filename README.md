@@ -24,7 +24,7 @@
 </p>
 
 > **Two targets, one tree:** this branch (`ipados`, formerly `main`) is the **iPadOS build** (boots to the home screen). The **macOS port** lives on the [`macos` branch](https://github.com/F-e-n-y-x/UniXNU-Redmi-Pad-Pro-5G/tree/macos):
-> macOS 27.3 boots from internal storage and launchd spawns system daemons (2026-11-24); the full system volume is next.
+> macOS 27.3 reaches the Finder desktop with the Dock on this tablet (2026-12-01); it has its own README and known-issues list there.
 > Cloned before the rename? Run once: `git branch -m main ipados && git fetch origin && git branch -u origin/ipados ipados && git remote set-head origin -a`
 > Experimental research software: it boots a real Apple OS on non-Apple hardware. Back up your device first.
 >
@@ -39,6 +39,8 @@
 - [Debugging](#debugging)
 - [Project layout](#project-layout)
 - [Roadmap](#roadmap)
+- [Help, or port it to another device](#help-or-port-it-to-another-device)
+- [Legal](#legal)
 - [Credits](#credits)
 
 ## What works
@@ -147,7 +149,20 @@ The kernel exposes a USB serial debug port. Use `tools/ruan-usbdbg.py`:
 3. Stability: bisect the `rbu187` crash about 40 s after boot (`ruan-bt=1`, `ruan-video=1` or `ruan-vm-free-scale` 4).
 4. Power: CPU big cluster stays at 2.4 GHz at 0.3 % load; then test `ruan-idle-wfi-us` and `ruan-sleep=1`.
 5. Bluetooth (stages 1–3 built), audio (stage 6 not written), video decode (stages B4–B5).
-6. macOS: root from the full 26C5035r system volume + SystemOS cryptex, then Data, setup skip and WindowServer (on the [`macos` branch](https://github.com/F-e-n-y-x/UniXNU-Redmi-Pad-Pro-5G/tree/macos)).
+6. macOS: boots to the desktop; remaining work (launch speed, rotation, idle power, Wi-Fi, audio) is tracked on the [`macos` branch](https://github.com/F-e-n-y-x/UniXNU-Redmi-Pad-Pro-5G/tree/macos).
+
+## Help, or port it to another device
+
+The kernel patches, the UEFI/boot chain and most drivers are written against the SM7435 platform, so a similar Qualcomm tablet or phone
+is the easiest next target. Start from `unixnu-ruan/` (the board directory), `tools/regen-binaries.sh` (turns a device's own files into
+build inputs) and [docs/hardware/ruan-dt-inventory.md](docs/hardware/ruan-dt-inventory.md) for how the device tree was mapped. Known issues
+are in the [What works](#what-works) table and in [docs/IPADOS-BRINGUP.md](docs/IPADOS-BRINGUP.md). Test reports on ruan and fixes for the
+open items (Wi-Fi routing, 120 Hz tearing, idle power) are welcome as issues or pull requests.
+
+## Legal
+
+No Apple software, firmware or IPSW is included or distributed here; you supply your own legally obtained iPadOS image. No Qualcomm or
+Xiaomi firmware is included either. This is an independent research project, not affiliated with Apple, Xiaomi or Qualcomm.
 
 ## Credits
 
