@@ -43,6 +43,14 @@ is no fix yet. Kernel builds referenced here (k12–k18) are RAM boots via `fast
   not `/System/Library/Extensions` (27.3's trusted-bundle check refuses that copy alone). Rebuild the Data image and add the new
   bundle's CDHashes to `trust.bundle`.
 
+### Touch lands in the wrong place in landscape (`fb-rotate=1`)
+![landscape desktop](img/landscape-desktop-2026-12-02.png)
+- **Cause:** the touch was rotated twice. `RuanTouch.c` `touch_orient()` already turns every touch by the display rotation, and
+  `NativeHidInput.cpp` `pointerSend()` turned it again, so a tap in the top-left corner landed bottom-left.
+- **Fix:** the second rotation was removed from `pointerSend()`; the USB command `touch.rot` shows the raw and final position.
+- **Verified:** user + `touch.rot` (raw 9076,3336 -> final 9757,5379, scaling only), 2026-12-02.
+- Still open: landscape via `fb-rotate=1` rotates every frame on the CPU, so it lags and tears; WindowServer-side rotation is next.
+
 ## Hardware facts (measured on the tablet)
 - **USB is USB 2 only.** The SS lanes are not routed: with the QMP PHY enabled through a patched dtbo, both plug orientations
   and both lanes ended in LTSSM `SS.Disabled` at 480M. Qualcomm's own Parrot (SM7435/SM6450) DTs disable SuperSpeed too.
