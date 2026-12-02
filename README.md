@@ -15,9 +15,24 @@ The tablet is a Xiaomi Redmi Pad Pro 5G (codename `ruan`, Cortex-A78/A55, Adreno
 authentication (PAC) that this CPU does not have. This project builds a PAC-free XNU kernel, rewrites the userland to match, and adds
 drivers for the tablet, so the stock macOS 27.3 system volume runs from the internal UFS storage.
 
+## Status 2026-12-02
+
+<p align="center">
+  <img src="docs/img/landscape-desktop-2026-12-02.png" alt="macOS desktop in landscape on the Redmi Pad Pro 5G" width="80%"><br>
+  <sub>Landscape desktop, rotated by WindowServer on the GPU (2026-12-02).</sub>
+</p>
+
+- **Smooth landscape:** WindowServer rotates on the GPU (no CPU copy); touch is correct in every orientation.
+- **CPU idle:** cores sleep in WFI with a timer bound and self-IPI wake; Low Power mode measured at -480 mA (from -1317 mA spinning).
+- **GPU hang after warm reboot** fixed (zap metadata moved off the USB DMA arena). GPU clock measured at 734 MHz (not the bottleneck).
+- **[Ruan Fixes](docs/RUAN-FIXES.md)** menu-bar app: rotation, power modes, own on-screen keyboard (typing needs Accessibility).
+- Open: changing the resolution freezes the display; Wi-Fi, sensors, audio. See [docs/FIXES.md](docs/FIXES.md).
+- Patches: [patches/2026-12-02/](patches/2026-12-02/) · research: [docs/RESEARCH.md](docs/RESEARCH.md) · tools:
+  [tools/ruan-fixes](tools/ruan-fixes/), [tools/ruan-rot](tools/ruan-rot/), [tools/host](tools/host/).
+
 ## Status at a glance
 
-Last updated 2026-12-01. ✅ works · 🚧 in progress · ❌ not started
+Last updated 2026-12-02. ✅ works · 🚧 in progress · ❌ not started
 
 | Area | Status | Notes |
 |---|---|---|
@@ -26,13 +41,14 @@ Last updated 2026-12-01. ✅ works · 🚧 in progress · ❌ not started
 | Desktop (WindowServer, Finder, Dock, menu bar) | ✅ | Metal on Adreno 710 through Turnip |
 | Dock and app icons | ✅ | Fixed 2026-11-30 (GPU macrotile mode), see [docs/FIXES.md](docs/FIXES.md) |
 | 8 CPU cores | ✅ | |
-| Touch, brightness, battery readout | ✅ | Touch is portrait only |
+| Touch, brightness, battery readout | ✅ | Touch correct in portrait and landscape |
 | Freezes under load | ✅ | Gone with the current kernel |
 | USB | ⚠️ | USB 2 only: the tablet does not wire the SuperSpeed lanes. No host mode for keyboard or mouse yet |
 | App launch speed | 🚧 | Slow: every app holds two 64 MiB GPU buffers (an 8 MiB cap is being tested) |
 | `iconservicesagent` | 🚧 | Crashes every ~10 s (CoreImage gets a nil texture) |
-| CPU idle, battery life | 🚧 | Cores spin instead of sleeping, so battery drain and heat are high |
-| Rotation, touch in landscape | 🚧 | Landscape boots, touch still maps as portrait |
+| CPU idle, battery life | ✅ | Fixed 2026-12-02: cores sleep in WFI; Low Power mode in Ruan Fixes |
+| Rotation, touch in landscape | ✅ | Fixed 2026-12-02: WindowServer GPU rotation from the Ruan Fixes menu, touch follows |
+| Changing the resolution | ❌ | Freezes the display (no scaler yet): do not change it |
 | Power and volume buttons | ⚠️ | Works, but can cause an early reset; off by default |
 | Wi-Fi, audio, Bluetooth | 🚧 | Work in progress |
 | Cameras, sensors, cellular | ❌ | |
@@ -142,6 +158,8 @@ macOS root to `sda22` (the iPadOS root there was backed up first).
 | Doc | What it covers |
 |---|---|
 | [docs/FIXES.md](docs/FIXES.md) | **Start here:** every known problem with its cause, the fix (file and boot-arg) and how it was verified; open issues with next steps |
+| [docs/RESEARCH.md](docs/RESEARCH.md) | Research index 2026-12-02 with external references and licence notes |
+| [docs/RUAN-FIXES.md](docs/RUAN-FIXES.md) | The Ruan Fixes menu-bar app: features, status, design rule |
 | [docs/first-boot.md](docs/first-boot.md) | The boot log: every boot (RAM 1–8, UFS 1–17), what it showed, the cause and the fix |
 | [docs/next-steps.md](docs/next-steps.md) | Prioritized roadmap from "launchd runs" to "desktop on screen", with the source of each fix |
 | [docs/macos-ports-survey.md](docs/macos-ports-survey.md) | Other macOS-on-ARM / UniXNU ports and what each one contributes here |
@@ -160,6 +178,8 @@ macOS root to `sda22` (the iPadOS root there was backed up first).
 | `unixnu-ruan-macos/` | The macOS board dir (a fork of the iPadOS board `unixnu-ruan/` on [`main`](https://github.com/F-e-n-y-x/UniXNU-Redmi-Pad-Pro-5G/tree/main) plus the macOS changes; it lags the iPadOS drivers): `board.toml`, `configs/ruan_macos*_defconfig`, `patches/xnu-12377/` (`series` + `ufs.series`), `package/RuanMacUfs.cpp` (UFS root start), `package/pacstrip/`, `scripts/build-ruan-mac-ufs.py` |
 | `unixnu-core-macos/` | Changes to the UniXNU checkout used for macOS, as patches (`apply.sh <UniXNU>`; commits in `COMMITS.txt`) |
 | `tools/` | `build-macos-ramroot.sh` (kernel + boot set; `UFS=1` for the UFS root), `make-macos-ufs-board.sh` (UFS board variant), `make-macos-ufs-root.py` (the `sda22` image), `rebuild-macos-root.py`, `adhoc-resign.py` (ad-hoc signing + CDHashes), `cache-addr.py` (runtime address → cache library), `kc-nopac.py`, PAC and CPU-feature scans |
+| `patches/2026-12-02/` | Numbered patches for the 2026-12-02 fixes (header in each: what, why, how verified; `experimental/` = untested) |
+| `tools/ruan-fixes/`, `tools/ruan-rot/`, `tools/host/` | Ruan Fixes app and rotation tool sources (no binaries); host scripts (guard, test runner, landscape screenshot) |
 | `docs/` | Boot log, next steps, ports survey, research |
 
 Not in git (Apple binaries, large): the work trees `host-work/UniXNU-macos` and `host-work/UniXNU-ruan-macos` (live copies of

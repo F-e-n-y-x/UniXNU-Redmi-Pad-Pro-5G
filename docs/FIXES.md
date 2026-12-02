@@ -1,6 +1,6 @@
 # macOS 27.3 on ruan: problems, causes and fixes
 
-Updated 2026-12-01. Each entry: symptom → cause → fix (file) → how it was verified. "Open" means the cause is known but there
+Updated 2026-12-02. Each entry: symptom → cause → fix (file) → how it was verified. "Open" means the cause is known but there
 is no fix yet. Kernel builds referenced here (k12–k18) are RAM boots via `fastboot boot`; nothing is flashed.
 
 ## Fixed
@@ -49,7 +49,66 @@ is no fix yet. Kernel builds referenced here (k12–k18) are RAM boots via `fast
   `NativeHidInput.cpp` `pointerSend()` turned it again, so a tap in the top-left corner landed bottom-left.
 - **Fix:** the second rotation was removed from `pointerSend()`; the USB command `touch.rot` shows the raw and final position.
 - **Verified:** user + `touch.rot` (raw 9076,3336 -> final 9757,5379, scaling only), 2026-12-02.
-- Still open: landscape via `fb-rotate=1` rotates every frame on the CPU, so it lags and tears; WindowServer-side rotation is next.
+- Superseded on 2026-12-02 by WindowServer rotation (below); `fb-rotate=1` is no longer needed.
+
+## Fixed on 2026-12-02 (patches: [patches/2026-12-02/](../patches/2026-12-02/))
+
+### Landscape lags and tears
+- **Cause:** `fb-rotate=1` turned every frame on the CPU (copy + rotate per swap), so frames were slow and torn.
+- **Fix:** WindowServer rotates on the GPU. `ruan-rot` / Ruan Fixes call `SLSSetDisplayRotation(90)`; the framebuffer publishes
+  `SupportsRotation`/`IOMFBSupportsRotation`=false and `IOMFBDisableFlip`=true so CoreAnimation composes already-rotated portrait
+  frames itself (patch 08). The driver does no rotation copy (`copies=0`).
+- **Verified:** user, k30 (2026-12-02 ~16:40) and k32 (from the Ruan Fixes menu).
+
+### Frozen picture after rotating
+- **Cause:** the swap validator required a full-panel destination rect. After a WindowServer rotation CA sends the full portrait
+  frame with a smaller dest rect (e.g. 34,103 1532x2451); the validator refused it (k25: accepted 13, rejected 1756, reason 3).
+- **Fix:** accept a full-frame source with a dest rect inside the panel (patch 08; refusal reasons are now logged as `NLD swap`).
+- **Verified:** k29/k30, smooth landscape, swaps accepted.
+
+### Touch rotated twice under WindowServer rotation
+- **Cause:** once WindowServer rotates the display it also rotates the absolute pointer; the kernel turned it again via
+  `ruan-touch-rotate`.
+- **Fix:** the kernel only logs `ruan-touch-rotate` (boot-arg `ruan-touch-follow=1` restores the old behaviour), patch 08; plus the
+  earlier `NativeHidInput.cpp` double-rotation removal, patch 01.
+- **Verified:** user, k30: landscape touch correct.
+
+### GPU hangs at the zap shader after a warm reboot
+- **Cause:** the zap metadata page sat at 0x80D00000, which is also the USB CDC debug DMA arena; USB traffic overwrote the
+  metadata before the secure monitor read it.
+- **Fix:** metadata page moved to 0x80D40000 (reserved HLOS memory below 4 GiB, ramoops record 1), patch 02.
+- **Verified:** k25 and later come up after warm reboots.
+
+### CPU never idles (battery drain, heat)
+- **Cause:** with `SIGPdisabled` kept, `cpu_idle` spun on every core: ~2.1e9 refused SIGPs, 0 WFI, -1317 mA (baseline).
+  SGIs (self-IPI) are in fact delivered on ruan, so a core can sleep in WFI and be woken.
+- **Fix:** timer-bounded WFI in xnu `cpu_idle` (`ruan-idle-wfi-us=10000`) + `armcpu-self-ipi=1` as default boot-args, SPMI lock in
+  BootReset, USB `idle`/`sgi.probe`/`ipi` commands (patches 03-07).
+- **Verified:** k26 idle ladder: cores in WFI, current down. Ruan Fixes Low Power (cpu cap 1200 MHz, idle 20 ms): -480 mA at 38%
+  on PC USB.
+
+### No vsync at 60 Hz
+- **Cause:** `NativeLegacyDisplay.cpp` published the refresh properties only for `hz>60`, so at exactly 60 Hz nothing was
+  published (found in lss717 b09da59).
+- **Fix:** `hz>=60` (patch 08). **Verified:** k32 and later boot with it; frame pacing not measured yet.
+
+### Settings > Displays has no Rotation row for the built-in panel
+- **Cause:** a macOS rule, not a bug: built-in panels never get the Rotation row unless already rotated. "Built-in" is decided by
+  `SLSDisplayStatusQuery(id,5)`, not `IODisplayIsBuiltIn`; a real `external` key on the framebuffer loses the main display.
+- **Fix:** rotation lives in the Ruan Fixes menu-bar app ([RUAN-FIXES.md](RUAN-FIXES.md)). **Verified:** user, k32.
+
+### GPU clock (checked, not a problem)
+- `gpu.clk` (patch 09): PLL0 L=0x4C alpha 0x7555 = 1468 MHz, gfx3d div 3 = **734 MHz measured** (734002 kHz). The GMU already
+  programs it, so the "PLL left at 295 MHz" problem seen on POCO X6 does not apply. Optional boost `ruan-gpu-mhz=940` is untested.
+
+## Open (2026-12-02)
+
+### Changing the resolution freezes the display
+- **Cause (known):** scaled modes need a hardware scaler (Macs use DCP). With `IOMFBScalingLimits` 4/4 CA sent 1920x3072 to be
+  scaled into 1600x2560; with 1/1 (patch 08) it sends an unscaled smaller surface (1598x998 dest 1,781, or 1532x2451 dest 34,103),
+  which the validator still refuses. The Ruan Fixes "safe resolution" froze too (k33).
+- **Next:** accept sub-rect frames with an offset copy/letterbox; proper fix = DPU QSEED3LITE scaler. Until then: do not change the
+  resolution.
 
 ## Hardware facts (measured on the tablet)
 - **USB is USB 2 only.** The SS lanes are not routed: with the QMP PHY enabled through a patched dtbo, both plug orientations
@@ -57,6 +116,10 @@ is no fix yet. Kernel builds referenced here (k12–k18) are RAM boots via `fast
   No DisplayPort over USB-C.
 - GPU: Adreno 710, chip id `0x07010000`, UBWC 4, hbb 14, min access 32 (KGSL `IOCTL_KGSL_DEVICE_GETPROPERTY`).
 - Touch/panel: Novatek NT36532 over SPI, Xiaomi "N83" BOE panel (C-PHY video mode). Wi-Fi/BT: WCN6750.
+- SGIs (self-IPIs) are delivered (USB `sgi.probe`), so WFI idle with self-IPI wake works.
+- Accelerometer and light sensor are NOT on the AP: BMI3x0/ICM4x6xx and STK3BCx sit on the ADSP sensor core (SSC, I3C/I2C).
+  Reaching them needs ADSP boot + GLINK/QRTR + FastRPC + the SSC QMI client (plan with audio, weeks of work).
+- Core 2 does start; the apparent failure is an ArmCpu step-counter race (2-line fix known, not applied yet).
 - Hypervisor: Gunyah with `gh-watchdog`. Type-C/PD/charger are owned by the ADSP (pmic_glink UCSI).
 
 ## Open
@@ -66,13 +129,8 @@ is no fix yet. Kernel builds referenced here (k12–k18) are RAM boots via `fast
   `mach_msg` timeouts (WallpaperAerials, secd, VTDecoderXPCService).
 - **`iconservicesagent` aborts every ~10 s:** `MPSImageUnaryKernel.mm:335 "[%@ apply...] source may not be nil"` from
   `CIBlurProcessor`: CoreImage gets a nil texture from our Metal frontend.
-- **CPU never idles (battery, heat):** with `SIGPdisabled` kept, `cpu_idle` spins on every core (`sheng_idle_sigp_refused`
-  ~3 M/s) and no IPIs are sent. `ruan-sigp-recover=1` was only tested without `-timesync_bringup`; retest.
-- **Rotation:** `fb-rotate=1` boots a landscape desktop (CPU-rotated copy), but touch still maps as portrait.
-  `NativeHidInput.cpp` now rotates the touch-pointer coordinates, but touches seem to take another path; next: log the rotation
-  value and coordinates in the USB `touch` status. The Settings > Displays Rotation menu is gated by CoreDisplay's
-  `kCGDisplaySupportsRotation`; `CGXSetDisplayRotation` needs the framebuffer's `IOFBProbeOptions` transform bit → test switch
-  `fb-probeopts=<n>` (untested). `fb-external=1` (IODisplayIsBuiltIn=false) leaves WindowServer on the text console.
+- CPU idle: fixed 2026-12-02 (above).
+- Rotation: fixed 2026-12-02 via WindowServer (above).
 
 ## Debug tools used (USB CDC terminal, `tools/ruan-usbdbg.py`, boot-arg `ruan-usbdbg=1`)
 - `cmd status` (heartbeat: free/wired pages, `gpu=` MB of GPU buffers, exec/exit counts), `cmd cpu`, `cmd cpufreq`, `cmd gpu`,
