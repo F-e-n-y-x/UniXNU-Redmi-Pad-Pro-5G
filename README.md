@@ -206,3 +206,15 @@ fastboot boot ruan-ramroot-usb-macos.img
 [UniXNU](https://github.com/UniXNU): UniXNU-sheng (47-bit user VA, 16 KiB dyld fixups, Darwin 26 spawn attributes, the macOS Data
 and boot-task work); darwin-lisa / Bergamota for the PAC-neutralisation approach; BxiiDN/macOS-Pad-6 for the SM8250 pacstrip work;
 oosexgang/hakios-xnu-kernel (MIT) for the FIPS re-seal.
+
+## System Report on the tablet (2026-12-02)
+macOS 27.3 sees the Redmi Pad Pro 5G as a "MacBook Pro" (Mac17,11). Identifying IDs are blurred.
+
+| | |
+|---|---|
+| ![Hardware](docs/img/system-report/01-hardware-overview.png) | ![Battery](docs/img/system-report/02-power-battery.png) |
+| Hardware overview: 8 cores (4P+4E), 5.42 GB | Battery from our gauge driver (Condition fix pending) |
+| ![Boot policy](docs/img/system-report/03-controller-boot-policy.png) | ![Wi-Fi software](docs/img/system-report/06-wifi-software.png) |
+| Boot policy reported by the port | Apple Wi-Fi stack present (IO80211 1200.13.1), no interface yet |
+| ![Extensions](docs/img/system-report/04-extensions.png) | ![IOKit families](docs/img/system-report/05-extensions-iokit-families.png) |
+| Loaded Apple kernel extensions (incl. AppleMultitouchDriver) | IOKit families: GPU, HID, Skywalk, TimeSync, USB |
