@@ -1,0 +1,17 @@
+--- a/macOS/macos/tools/make-macos-data.py	2026-12-02 17:21:22.338295801 +0530
++++ b/macOS/macos/tools/make-macos-data.py	2026-12-02 17:21:22.484508021 +0530
+@@ -409,6 +409,14 @@
+             tree.write('Users/Shared/ruan-rot', (os.environ['RUAN_ROT_ANGLE'] + '\n').encode(), 0o666, uid=501, gid=20)
+         print('Data: ruan-rot + LaunchAgent installed')
+ 
++    # RUAN_FIXES=1: Ruan Fixes (menu-bar app, macOS/staged/ruan-fixes; one Mach-O with its Info.plist embedded) + its Aqua
++    # LaunchAgent; signed with the rest of bin_dir below, so its CDHash lands in OUT_DIR/oslog.cdhash.
++    if os.environ.get('RUAN_FIXES') == '1':
++        fixes = Path(os.environ.get('RUAN_FIXES_DIR', Path(__file__).resolve().parents[2] / 'staged/ruan-fixes'))
++        tree.write('private/var/ngpu/bin/ruan-fixes', (fixes / 'ruan-fixes').read_bytes(), 0o755)
++        tree.write('Library/LaunchAgents/com.ruan.fixes.plist', (fixes / 'com.ruan.fixes.plist').read_bytes(), 0o644)
++        print('Data: ruan-fixes + LaunchAgent installed')
++
+     bin_dir = work / 'private/var/ngpu/bin'
+     if bin_dir.is_dir() and any(bin_dir.iterdir()):
+         out.mkdir(parents=True, exist_ok=True)

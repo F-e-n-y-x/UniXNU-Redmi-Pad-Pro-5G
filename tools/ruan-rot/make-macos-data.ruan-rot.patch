@@ -1,0 +1,16 @@
+--- a/macOS/macos/tools/make-macos-data.py	2026-12-02 08:42:03.958770106 +0530
++++ b/macOS/macos/tools/make-macos-data.py	2026-12-02 08:42:03.976374064 +0530
+@@ -399,6 +399,13 @@
+             RunAtLoad=True, KeepAlive=True, ProcessType='Background'), fmt=plistlib.FMT_XML), 0o644)
+         print('Data: ruan-brightnessd + LaunchAgent installed')
+ 
++    # RUAN_ROT=1: ruan-rot (WindowServer rotation tool, macOS/staged/ruan-rot) + its LaunchAgent; signed with the rest of bin_dir below.
++    if os.environ.get('RUAN_ROT') == '1':
++        rot = Path(os.environ.get('RUAN_ROT_DIR', Path(__file__).resolve().parents[2] / 'staged/ruan-rot'))
++        tree.write('private/var/ngpu/bin/ruan-rot', (rot / 'ruan-rot').read_bytes(), 0o755)
++        tree.write('Library/LaunchAgents/com.ruan.rot.plist', (rot / 'com.ruan.rot.plist').read_bytes(), 0o644)
++        print('Data: ruan-rot + LaunchAgent installed')
++
+     bin_dir = work / 'private/var/ngpu/bin'
+     if bin_dir.is_dir() and any(bin_dir.iterdir()):
+         out.mkdir(parents=True, exist_ok=True)

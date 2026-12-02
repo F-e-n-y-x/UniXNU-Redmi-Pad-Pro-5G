@@ -1,0 +1,249 @@
+Display (GopFramebuffer NativeLegacyDisplay.cpp): WindowServer GPU rotation, vsync at 60 Hz, scaling limits 1/1
+Tree: UniXNU-macos (drivers/GopFramebuffer/). Apply: patch -p1. One combined diff (pre-k27 -> k34 source); it contains:
+ - ca-rotation 01: publish SupportsRotation/IOMFBSupportsRotation=false + IOMFBDisableFlip=true so CoreAnimation rotates
+   on the GPU itself; validateSwap reports why a swap is refused (NLD swap lines).
+ - ca-rotation 02: fb-turn=1 accept+turn fallback (OFF by default, experimental).
+ - ca-rotation 03: validateSwap is verify_swap (vtable slot 417) - documented and checked.
+ - dest-rect accept: after a WindowServer rotation CA sends a full portrait frame with a smaller dest rect; accept it.
+ - ruan-touch-rotate ignored (logged only; WindowServer rotates the pointer itself). ruan-touch-follow=1 restores it.
+ - requestProbe rotate: record only.
+ - vsync: refresh properties published for hz>=60 (was hz>60, so at exactly 60 Hz nothing was published = no vsync).
+ - IOMFBScalingLimits RGBLayer Min/Max 4 -> 1 (no hardware scaler yet).
+Verified: user k30 (landscape via ruan-rot/Ruan Fixes + correct touch, copies=0), k32 (Ruan Fixes rotation), 2026-12-02.
+Still open: scaled resolutions freeze (see docs/FIXES.md). Status: VERIFIED (rotation, vsync); scaling = partial.
+
+--- a/drivers/GopFramebuffer/NativeLegacyDisplay.cpp
++++ b/drivers/GopFramebuffer/NativeLegacyDisplay.cpp
+@@ -338,9 +338,12 @@
+             case 0x00:r=0;t=0;break;
+             case 0x30:r=1;t=3;break;
+             case 0x50:r=3;t=5;break;
++            case 0x60:r=2;t=6;break;
+             default:return kIOReturnUnsupported;
+         }
+-        if(setRotateLive(r,1)<0)return kIOReturnUnsupported;
++        // WindowServer composites the rotation on the GPU and sends plain portrait swaps (k29/k30, 2026-12-02): only record the
++        // transform; the old setRotateLive CPU path froze the picture.
++        IOLog("NativeLegacyDisplay: requestProbe rotate %u (transform %u), WindowServer rotates\n",r,t);
+         setProperty("IOFBTransform",(unsigned long long)t,32);
+         return kIOReturnSuccess;
+     }
+@@ -351,8 +354,11 @@
+         OSDictionary *d=OSDynamicCast(OSDictionary,props);
+         OSNumber *n=d?OSDynamicCast(OSNumber,d->getObject("ruan-touch-rotate")):nullptr;
+         if(!n || n->unsigned32BitValue()>3)return kIOReturnBadArgument;
+-        native_legacy_rotate=n->unsigned32BitValue();
+-        IOLog("NativeLegacyDisplay: ruan-touch-rotate=%u\n",(unsigned)native_legacy_rotate);
++        // WindowServer rotates the absolute pointer itself after SLSSetDisplayRotation: turning the touch here too gave a double
++        // rotation (k29, user: "touch still portrait", 2026-12-02). Logged only; ruan-touch-follow=1 restores following it.
++        unsigned follow=0;PE_parse_boot_argn("ruan-touch-follow",&follow,sizeof(follow));
++        if(follow==1)native_legacy_rotate=n->unsigned32BitValue();
++        IOLog("NativeLegacyDisplay: ruan-touch-rotate=%u (%s)\n",(unsigned)n->unsigned32BitValue(),follow==1?"applied":"ignored, WindowServer rotates touch");
+         return kIOReturnSuccess;
+     }
+     bool panelMatches(const PE_Video &video,uint32_t width,uint32_t height) const {
+@@ -584,6 +590,12 @@
+         OSNumber *count=OSNumber::withNumber(1ULL,32);
+         if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);
+         OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
++        // The scanout cannot turn or mirror a layer. QuartzCore (26C5035r, display_supports_rotation_p, vtable slot 0xa58) hands a
++        // transformed layer to the display only when one of these allows it: SupportsRotation (IOMFBDisplay::update_display_modes),
++        // IOMFBSupportsRotation and IOMFBDisableFlip (AppleDisplay::update_display_limits; mirroring is allowed while the key is
++        // absent). With all three refusing, CoreAnimation turns the picture in its own composition and swaps a plain full frame.
++        setProperty("SupportsRotation",kOSBooleanFalse);setProperty("IOMFBSupportsRotation",kOSBooleanFalse);
++        setProperty("IOMFBDisableFlip",kOSBooleanTrue);
+     }
+     bool startDisplay(IOService *provider) {
+         if(!IOMobileFramebufferLegacy::start(provider))return false;
+@@ -628,7 +640,7 @@
+         // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
+         // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
+         unsigned hz=native_legacy_refresh_hz();
+-        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
++        if(primary && hz>=60 && hz<=240)native_legacy_set_refresh_properties(this);   // >=60: at exactly 60 nothing was published, so no vsync clients (fork lss717 b09da59)
+         IOService::registerService(options);native_legacy_registration_observed(this);
+     }
+     bool isMainDisplay() override {return primary;}
+@@ -710,6 +722,15 @@
+         IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+         PE_Video video={};
+         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
++        // A swap validateSwap took under fb-turn=1: the surface is the display turned by a quarter (nothing else gets here with a
++        // surface lower than the display). From here width x height is the surface's size, as with fb-rotate, and `turn` stands
++        // for `rotate`. The direction follows the touch rotation ruan-rot sets after SLSSetDisplayRotation (3 = 270 degrees);
++        // 90 degrees until then.
++        uint32_t turn=rotate;
++        if(!turn && width!=height && native_legacy_surface_width(surface)>=height && native_legacy_surface_height(surface)>=width &&
++           native_legacy_surface_height(surface)<height) {
++            turn=native_legacy_rotate==3?3:1;const uint32_t t=width;width=height;height=t;
++        }
+         uint64_t length=(uint64_t)width*height*4;
+         uint64_t sourceStride=native_legacy_surface_stride(surface);
+         uint64_t allocation=native_legacy_surface_allocation(surface);
+@@ -717,7 +738,8 @@
+            native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
+            !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
+            PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+-           !panelMatches(video,width,height) || video.v_depth!=32 || video.v_rotate ||
++           !(turn?(video.v_width==height && video.v_height==width):(video.v_width==width && video.v_height==height)) ||
++           video.v_depth!=32 || video.v_rotate ||
+            !native_legacy_surface_bounds(video.v_width,video.v_height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+         }
+@@ -728,7 +750,7 @@
+         }
+         noteSurface(surface,memory);
+         const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));
+-        if(half && rotate){native_legacy_transfer_observed(kIOReturnUnsupported,request,0);return;}
++        if(half && turn){native_legacy_transfer_observed(kIOReturnUnsupported,request,0);return;}
+         if(half) {
+             // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
+             // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
+@@ -744,7 +766,7 @@
+             }
+         }
+         if(directOn && !half && !gpuBypass && latchRequest)stat(5);
+-        if(directOn && !half && !gpuBypass && !latchRequest) {
++        if(directOn && !half && !gpuBypass && !latchRequest && !turn) {
+             if(!gpuWrote(request)) {transferred=true;return;}
+             const int slot=directSlot(surface,memory);
+             if(slot>=0) {
+@@ -760,7 +782,7 @@
+         }
+         directToBoot();
+         stat(7);note(7,-1,request);
+-        if(!gpuBypass && !rotate && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
++        if(!gpuBypass && !turn && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
+             native_legacy_swap_stage(1);countFormat(half?7:6);
+             shadowValid=false;gpuRequest=request;gpuTraceRequest=traceId(request);gpuLength=length;transferred=true;
+@@ -803,7 +825,7 @@
+             finishTransfer(request);
+             return;
+         }
+-        if(!rotate && !native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
++        if(!turn && !native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+             bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+             source->getLength(),sourceStride,width,height)) {
+             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+@@ -813,9 +835,9 @@
+         }
+         uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+         uint64_t stored=UINT64_MAX;
+-        if(rotate) {
++        if(turn) {
+             if(!native_legacy_copy_rotated(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),
+-                video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,rotate)) {
++                video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,turn)) {
+                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+             }
+             stored=length;shadowValid=false;
+@@ -981,6 +1003,41 @@
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+     bool consoleReleased=false;
+ #endif
++    uint32_t refusedLogs=0,refusedReason=0,turnedLogs=0,refusedCount=0;
++    // The per-layer transform of a swap request (26C5035r, IOMobileFramebufferLegacy::swap_submit: request[0x268 + 4 * layer] =
++    // the client's value & 7). The family never tests it: this class's validateSwap is its verify_swap (vtable slot 417).
++    static constexpr unsigned kRequestTransform=616;
++    // Rotation bring-up: what a swap asked for. The fields the validator reads, the surface, and the request words around the layer
++    // masks, where the per-layer transform is expected (IOMobileFramebuffer.framework kern_SwapSetLayer: 1 and 3 = quarter turns,
++    // 2 = half turn, 4 and 5 = mirrors, 6 and 7 = turn + mirror). reason: validateSwap's, or 100 for an accepted turned swap.
++    void reportSwap(const unsigned char *bytes,unsigned reason,OSObject *surface) {
++        auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
++        uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
++        const bool is=surface && surface->metaCast("IOSurface");
++        IOLog("NLD swap reason %u display %ux%u masks %x %x %x options %x %x %x dims %ux%u surface %llux%llu fmt %x stride %llu\n",
++            reason,w,h,word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8),word(kRequestOptions),
++            word(kRequestOptions+4),word(kRequestOptions+8),word(kRequestDims),word(kRequestDims+4),
++            is?native_legacy_surface_width(surface):0ull,is?native_legacy_surface_height(surface):0ull,
++            is?native_legacy_surface_format(surface):0u,is?native_legacy_surface_stride(surface):0ull);
++        IOLog("NLD swap refused %u transform %u %u %u %u\n",refusedCount,word(kRequestTransform),word(kRequestTransform+4),
++            word(kRequestTransform+8),word(kRequestTransform+12));
++        // The same in the registry (ioreg -r -c NativeLegacyDisplay), because the kernel log's ring loses the first reports.
++        char last[256];
++        snprintf(last,sizeof(last),"reason %u refused %u masks %x %x %x options %x %x %x transform %u rect0 %u %u %u %u rect1 %u %u %u %u surface %llux%llu fmt %x",
++            reason,refusedCount,word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8),word(kRequestOptions),
++            word(kRequestOptions+4),word(kRequestOptions+8),word(kRequestTransform),word(kRequestRect0),word(kRequestRect0+4),
++            word(kRequestRect0+8),word(kRequestRect0+12),word(kRequestRect1),word(kRequestRect1+4),word(kRequestRect1+8),
++            word(kRequestRect1+12),is?native_legacy_surface_width(surface):0ull,is?native_legacy_surface_height(surface):0ull,
++            is?native_legacy_surface_format(surface):0u);
++        setProperty("NLDSwapReport",last);
++        for(unsigned layer=0;layer<4;++layer)
++            IOLog("NLD swap layer %u rect0 %u %u %u %u rect1 %u %u %u %u\n",layer,
++                word(kRequestRect0+layer*16),word(kRequestRect0+layer*16+4),word(kRequestRect0+layer*16+8),word(kRequestRect0+layer*16+12),
++                word(kRequestRect1+layer*16),word(kRequestRect1+layer*16+4),word(kRequestRect1+layer*16+8),word(kRequestRect1+layer*16+12));
++        for(unsigned offset=kRequestMasks-128;offset<kRequestDims+136;offset+=32)
++            IOLog("NLD swap +%u: %08x %08x %08x %08x %08x %08x %08x %08x\n",offset,word(offset),word(offset+4),
++                word(offset+8),word(offset+12),word(offset+16),word(offset+20),word(offset+24),word(offset+28));
++    }
+     bool validateSwap(const OriginalLegacySwapRequest *request) override {
+         // Qualified original request fields are packed; use memcpy for each
+         // access. Accept only one full-frame, untransformed, nonplanar BGRA
+@@ -999,10 +1056,37 @@
+                 const unsigned rectOffsets[]={kRequestRect0,kRequestRect1};
+                 for(unsigned offset: rectOffsets) {
+                     uint32_t rect[4]={};memcpy(rect,bytes+offset,sizeof(rect));
+-                    rectangles=rectangles && rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
++                    // The destination (rect1) may be a smaller rectangle inside the panel: after a WindowServer rotation CA sends the
++                    // already-rotated full portrait frame with dest 34,103 1532x2451 (k28, 2026-12-02). shortcut: shown full-screen,
++                    // unscaled; scale into rect1 if that ever looks wrong.
++                    const bool inside=offset==kRequestRect1 && rect[2] && rect[3] && rect[0]+rect[2]<=width && rect[1]+rect[3]<=height;
++                    rectangles=rectangles && (inside || (rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height));
+                 }
+                 bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
+-                if(width && height && rectangles && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
++                // fb-turn=1 (fallback, off by default): CoreAnimation left a quarter turn to the display. Take one full-frame 8-bit layer
++                // whose surface is the display turned (height x width); kickOnce turns it in the CPU copy. From here width x height is the
++                // surface's size. shortcut: the rectangles and dimensions may name either orientation and the option words are not
++                // checked, because the request's transform field is not located yet (reportSwap prints the candidates); test that
++                // field here once it is known.
++                bool turned=false;
++                unsigned turnArg=0;PE_parse_boot_argn("fb-turn",&turnArg,sizeof(turnArg));
++                if(turnArg==1 && !rotate && width!=height && native_legacy_surface_width(surface)>=height &&
++                   native_legacy_surface_height(surface)>=width && native_legacy_surface_height(surface)<height &&
++                   !nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface))) {
++                    turned=true;
++                    for(unsigned offset: rectOffsets) {
++                        uint32_t rect[4]={};memcpy(rect,bytes+offset,sizeof(rect));
++                        turned=turned && rect[0]==0 && rect[1]==0 &&
++                            ((rect[2]==width && rect[3]==height) || (rect[2]==height && rect[3]==width));
++                    }
++                    turned=turned && ((word(kRequestDims)==width && word(kRequestDims+4)==height) ||
++                                      (word(kRequestDims)==height && word(kRequestDims+4)==width));
++                    if(turned) {
++                        if(turnedLogs<4){++turnedLogs;reportSwap(bytes,100,surface);}
++                        const uint32_t t=width;width=height;height=t;
++                    }
++                }
++                if(width && height && (turned || (rectangles && options && word(kRequestDims)==width && word(kRequestDims+4)==height))) {
+                     reason=4;
+                     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+                     // A surface larger than the display (rows or lines padded to the GPU's alignment) is accepted: only the visible rectangle,
+@@ -1042,7 +1126,15 @@
+             if(!consoleReleased){consoleReleased=true;PE_initialize_console(nullptr,kPEDisableScreen);}
+ #endif
+             addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
+-        else removeValidated(request);
++        else {
++            removeValidated(request);
++            // The first 6 refusals and each change of reason (24 reports at most), then every 256th refusal, so that a late
++            // capture of the kernel log still holds one (k27: the log began at swap 284, after all the reports).
++            ++refusedCount;
++            if(enabled==1 && request && (refusedLogs<6 || (reason!=refusedReason && refusedLogs<24) || !(refusedCount&255))) {
++                ++refusedLogs;refusedReason=reason;reportSwap(bytes,reason,surface);
++            }
++        }
+         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
+     }
+     // The original slot-188 caller passes a uint32_t output and consumes an
+@@ -1176,7 +1268,8 @@
+             if(!putNumber(source,"MaxSrcBufferWidth",16384) || !putNumber(source,"MaxSrcBufferHeight",16384) ||
+                !putNumber(source,"MaxSrcRectWidth",8192) || !putNumber(source,"MaxSrcRectTotal",0) ||
+                !putNumber(source,"IOMFBMaxCompressedSizeInBytes",0))break;
+-            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;
++            // 1/1: no hardware scaler, so CA renders scaled modes at panel size instead of sending a 1920x3072 frame to scale (2026-12-02 freeze)
++            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",1) || !putNumber(scaling,"RGBLayer_MaxScale",1))break;
+             done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&
+                  setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);
+         } while(false);

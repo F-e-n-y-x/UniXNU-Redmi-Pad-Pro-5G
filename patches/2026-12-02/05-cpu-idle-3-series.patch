@@ -1,0 +1,15 @@
+CPU idle 3/5: list ruan-idle-wfi.patch right after ruan-smp-sigp.patch in the xnu patch series.
+Tree: UniXNU-ruan-macos. Status: VERIFIED (set).
+
+ruan: list ruan-idle-wfi.patch right after ruan-smp-sigp.patch (it patches the cpu_idle lines that one adds).
+
+--- a/patches/xnu-12377/ufs.series
++++ b/patches/xnu-12377/ufs.series
+@@ -25,6 +25,7 @@ ruan-sha3-emulate.patch
+ ruan-wc-dram-unmanaged-default.patch
+ # SMP: sheng sigp recovery + verify-as-log; two-cluster Edge matrix
+ ruan-smp-sigp.patch
++ruan-idle-wfi.patch
+ ruan-edge-matrix.patch
+ # iPadOS parity: built-in default boot-args (command line wins); >4 s wait logger
+ ruan-default-bootargs.patch

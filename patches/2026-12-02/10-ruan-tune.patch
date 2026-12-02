@@ -1,0 +1,179 @@
+RuanTune: runtime knobs for the Ruan Fixes app (RuanBacklight.cpp setProperties "ruan-tune", RuanCpuFreq cap, idle bound)
+Tree: UniXNU-ruan-macos. Keys: bl-cap-pct, cpu-cap-mhz, idle-us; out-of-range requests refused as a whole; published as
+"RuanTune" on the backlight service.
+Verified: k33, Ruan Fixes Low Power: {bl-cap-pct 70, cpu-cap-mhz 1200, idle-us 20000} -> CPUFREQ 1113/1190 MHz (was
+1958/2400), WFI bound 20000 us, -480 mA at 38% on PC USB. Status: VERIFIED.
+
+diff -urN a/package/RuanBacklight.cpp b/package/RuanBacklight.cpp
+--- a/package/RuanBacklight.cpp	2026-12-02 18:33:40.281250680 +0530
++++ b/package/RuanBacklight.cpp	2026-12-02 18:41:17.771223323 +0530
+@@ -14,6 +14,18 @@
+ #include <libkern/c++/OSBoolean.h>
+ #include <libkern/c++/OSData.h>
+ #include <pexpert/pexpert.h>
++#if RUAN_MACOS
++#include <IOKit/IOUserClient.h>
++#include <libkern/c++/OSArray.h>
++// RuanTune: runtime knobs for the Ruan Fixes app, set with {"ruan-tune": {...}} on this service and published as "RuanTune".
++// Nothing changes unless the app sets a key; every target is a weak import, so a missing one just drops out of "caps".
++extern "C" uint32_t ruan_idle_wfi_us __attribute__((weak_import));   // patches/xnu-12377/ruan-idle-wfi.patch
++extern "C" int ruan_cpufreq_cap(unsigned mhz) __attribute__((weak_import));
++extern "C" int boot_reset_mark_bootloader(char *text, unsigned cap) __attribute__((weak_import));
++static uint32_t s_tune_cpu_mhz, s_tune_bl_pct = 100, s_boot_hw_max, s_boot_idle_us = ~0u;
++static void ruan_tune_publish(IOService *svc);
++static IOReturn ruan_tune_apply(IOService *svc, OSDictionary *req, bool *blChanged);
++#endif
+ #include <kern/clock.h>
+ #include <mach/mach_time.h>
+ 
+@@ -426,6 +438,7 @@
+         force->release();
+     }
+     setProperty("ruan-backlight", kOSBooleanTrue);
++    ruan_tune_publish(this);
+ #endif
+ 
+     publish(m_level);
+@@ -453,6 +466,16 @@
+ 
+     OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"));
+ #if RUAN_MACOS
++    OSDictionary *tune = OSDynamicCast(OSDictionary, dictionary->getObject("ruan-tune"));
++    if (tune) {
++        bool blChanged = false;
++        const IOReturn rc = ruan_tune_apply(this, tune, &blChanged);
++        if (blChanged) {   // re-send the current level so the new ceiling applies now
++            __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)m_level << 16, __ATOMIC_RELEASE);
++            if (m_request) m_request->setTimeoutUS(1);
++        }
++        return rc;
++    }
+     // macOS (BrightnessControl, ruan-brightnessd): {"brightness-nits": nits in 16.16}, linear onto 0..kMaxLevel
+     OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"));
+     const uint64_t fromNits = nits ? nits->unsigned64BitValue() * 1000 / 65536 * kMaxLevel / kMaxMilliNits : 0;
+@@ -476,6 +499,68 @@
+     return kIOReturnSuccess;
+ }
+ 
++#if RUAN_MACOS
++static void ruan_tune_publish(IOService *svc) {
++    OSDictionary *t = OSDictionary::withCapacity(5);
++    OSArray *caps = OSArray::withCapacity(4);
++    if (!t || !caps) {
++        OSSafeReleaseNULL(t);
++        OSSafeReleaseNULL(caps);
++        return;
++    }
++    const char *names[] = {&ruan_idle_wfi_us ? "idle-us" : nullptr, &ruan_cpufreq_cap ? "cpu-cap-mhz" : nullptr, "bl-cap-pct",
++                           &boot_reset_mark_bootloader ? "reboot-reason" : nullptr};
++    for (const char *n : names) {
++        const OSString *s = n ? OSString::withCString(n) : nullptr;
++        if (s) caps->setObject(s);
++        OSSafeReleaseNULL(s);
++    }
++    t->setObject("caps", caps);
++    OSNumber *n;
++    if ((n = OSNumber::withNumber(&ruan_idle_wfi_us ? ruan_idle_wfi_us : 0, 32))) t->setObject("idle-us", n), n->release();
++    if ((n = OSNumber::withNumber(s_tune_cpu_mhz, 32))) t->setObject("cpu-cap-mhz", n), n->release();
++    if ((n = OSNumber::withNumber(s_tune_bl_pct, 32))) t->setObject("bl-cap-pct", n), n->release();
++    svc->setProperty("RuanTune", t);
++    t->release();
++    caps->release();
++}
++
++// One {"ruan-tune": {...}} request; out-of-range values are refused as a whole before anything changes.
++static IOReturn ruan_tune_apply(IOService *svc, OSDictionary *req, bool *blChanged) {
++    OSNumber *idle = OSDynamicCast(OSNumber, req->getObject("idle-us"));
++    OSNumber *cpu = OSDynamicCast(OSNumber, req->getObject("cpu-cap-mhz"));
++    OSNumber *bl = OSDynamicCast(OSNumber, req->getObject("bl-cap-pct"));
++    OSString *reason = OSDynamicCast(OSString, req->getObject("reboot-reason"));
++    if (idle && (!&ruan_idle_wfi_us || (idle->unsigned32BitValue() && (idle->unsigned32BitValue() < 1000 || idle->unsigned32BitValue() > 50000))))
++        return kIOReturnBadArgument;
++    if (cpu && (!&ruan_cpufreq_cap || (cpu->unsigned32BitValue() && cpu->unsigned32BitValue() < 300))) return kIOReturnBadArgument;
++    if (bl && (bl->unsigned32BitValue() < 10 || bl->unsigned32BitValue() > 100)) return kIOReturnBadArgument;
++    if (reason && (!reason->isEqualTo("bootloader") || !&boot_reset_mark_bootloader)) return kIOReturnBadArgument;
++    // Only the console user may pick the next boot target (any process could set the other knobs, as with ruan-touch-rotate).
++    if (reason && IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeLocalUser) != kIOReturnSuccess) return kIOReturnNotPrivileged;
++    if (idle) {   // 0 = back to the boot value (boot-arg ruan-idle-wfi-us), saved on the first change
++        if (s_boot_idle_us == ~0u) s_boot_idle_us = ruan_idle_wfi_us;
++        ruan_idle_wfi_us = idle->unsigned32BitValue() ? idle->unsigned32BitValue() : s_boot_idle_us;
++    }
++    if (cpu && ruan_cpufreq_cap(s_tune_cpu_mhz = cpu->unsigned32BitValue()) < 0) IOLog("RuanTune: cpu-cap: no domain voted yet\n");
++    if (bl) {
++        if (!s_boot_hw_max) s_boot_hw_max = s_hw_max;
++        s_tune_bl_pct = bl->unsigned32BitValue();
++        s_hw_max = s_boot_hw_max * s_tune_bl_pct / 100 < 16 ? 16 : s_boot_hw_max * s_tune_bl_pct / 100;
++        *blChanged = true;
++    }
++    if (reason) {
++        char text[160];
++        const int rc = boot_reset_mark_bootloader(text, sizeof text);   // the app then restarts macOS normally (disks synced)
++        IOLog("RuanTune: reboot-reason bootloader: %d %s\n", rc, text);
++        if (rc) return kIOReturnError;
++    }
++    IOLog("RuanTune: idle-us %u cpu-cap-mhz %u bl-cap-pct %u\n", &ruan_idle_wfi_us ? ruan_idle_wfi_us : 0, s_tune_cpu_mhz, s_tune_bl_pct);
++    ruan_tune_publish(svc);
++    return kIOReturnSuccess;
++}
++#endif
++
+ static RuanBacklight *s_backlight = nullptr;
+ 
+ #include <libkern/OSKextLib.h>
+diff -urN a/package/RuanCpuFreq.c b/package/RuanCpuFreq.c
+--- a/package/RuanCpuFreq.c	2026-12-02 18:33:40.230348834 +0530
++++ b/package/RuanCpuFreq.c	2026-12-02 18:33:40.405185319 +0530
+@@ -46,6 +46,8 @@
+ #endif
+ static unsigned mode = RUAN_CPUFREQ_DEFAULT;
+ static volatile uint32_t *dom[2];   // USB `cpufreq`
++static uint32_t luts[2][kRows];      // RuanTune cpu-cap: each domain's LUT and boot vote (-1 = not voted)
++static int tops[2] = {-1, -1};
+ 
+ static void
+ domain(unsigned d, uint64_t phys)
+@@ -71,6 +73,10 @@
+ 	if (mode < 2 || top < 0 || !(r[kState / 4] & 0xff)) {   // no vote for a cluster that never came up (cpus=1)
+ 		return;
+ 	}
++	for (unsigned i = 0; i < kRows; i++) {
++		luts[d][i] = lut[i];
++	}
++	tops[d] = top;
+ 	unsigned cores = (r[kDcvs / 4] & 1) ? 4 : 1;   // ruan: 4 CPUs per domain
+ 	for (unsigned i = 0; i < cores; i++) {
+ 		r[(kPerf + 4 * i) / 4] = (uint32_t)top;
+@@ -95,6 +101,33 @@
+ 	snprintf(out, len, "mode %u d0 %u MHz d1 %u MHz", mode, s0, s1);
+ }
+ 
++// RuanTune (RuanBacklight.cpp setProperties "ruan-tune" cpu-cap-mhz): re-vote each voted domain with the highest non-turbo row at
++// or below mhz; 0 restores the boot vote. Returns -1 when no domain was voted (ruan-cpufreq<2, clusters not up yet).
++int
++ruan_cpufreq_cap(unsigned mhz)
++{
++	int done = -1;
++	for (unsigned d = 0; d < 2; d++) {
++		if (!dom[d] || tops[d] < 0) {
++			continue;
++		}
++		int row = tops[d];
++		for (; mhz && row > 0; row--) {
++			uint32_t v = luts[d][row];
++			unsigned f = (v >> 30) ? (v & 0xff) * 192 / 10 : 300;
++			if (f <= mhz && ((v >> 16) & 7) != 1) {
++				break;
++			}
++		}
++		unsigned cores = (dom[d][kDcvs / 4] & 1) ? 4 : 1;
++		for (unsigned i = 0; i < cores; i++) {
++			dom[d][(kPerf + 4 * i) / 4] = (uint32_t)row;
++		}
++		done = 0;
++	}
++	return done;
++}
++
+ void
+ ruan_cpufreq_start(void)
+ {

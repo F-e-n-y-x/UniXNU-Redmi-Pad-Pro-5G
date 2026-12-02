@@ -1,0 +1,103 @@
+CPU idle 4/5: USB debug commands `idle`, `sgi.probe`, `ipi` (package/UsbDebugCdc.cpp)
+Tree: UniXNU-ruan-macos. Diagnostics used to prove SGIs are delivered and to read per-core WFI counters.
+Status: VERIFIED (tooling).
+
+ruan: USB debug commands for the k24 idle ladder (package/UsbDebugCdc.cpp): `idle [N]` shows/sets the WFI timer bound of
+xnu-12377/ruan-idle-wfi.patch (us, 0 = spin), `sgi.probe` measures SGI self-delivery without side effects, `sgi.probe all` sends one IPI to
+each other started core and reports which arrived, `ipi N` sends one to core N (a core that takes it gets real IPIs until reboot).
+
+--- a/package/UsbDebugCdc.cpp
++++ b/package/UsbDebugCdc.cpp
+@@ -27,6 +27,11 @@ extern "C" volatile uint64_t armcpu_ipi_
+ extern "C" volatile uint32_t sheng_sigp_recovered __attribute__((weak_import)), sheng_idle_sigp_cleared __attribute__((weak_import)),
+     sheng_idle_sigp_refused __attribute__((weak_import)), sheng_edge_cross_type_steals[2] __attribute__((weak_import)),
+     sheng_edge_idle_beside_excess[2] __attribute__((weak_import));
++// USB `idle`, `sgi.probe`, `ipi` (k24): xnu-12377/ruan-idle-wfi.patch's bound and per-CPU WFI counts, and ArmCpu.cpp's IPI diagnostics
++extern "C" uint32_t ruan_idle_wfi_us __attribute__((weak_import));
++extern "C" uint64_t ruan_idle_wfi_count[] __attribute__((weak_import));
++extern "C" void armcpu_ipi_selftest(uint64_t aff) __attribute__((weak_import));
++extern "C" void armcpu_sgi_selfprobe(uint64_t *out) __attribute__((weak_import));
+ extern "C" unsigned armcpu_stats_row(unsigned, char *, unsigned) __attribute__((weak_import));   // ArmCpu.cpp, USB `cpu` (per-core rows need diag=1)   // RuanCpuFreq.c, USB `cpufreq`
+ extern "C" volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));   // NativeLegacyDisplay direct-scanout counters
+ extern "C" volatile uint32_t native_legacy_rotate __attribute__((weak_import));
+@@ -572,6 +577,18 @@ static unsigned gRebootAllowed = 0;   //
+ 
+ #include "UsbDebugGpu.h"   // ruan: the gpu command (gpu-dev stage S1)
+ 
++// One IPI to every core in mask, exactly as ArmCpu::signalCPU sends it (SGI 0, or the SPI with armcpu-spi-ipi=1; ruan's core N has
++// MPIDR affinity N << 8). Returns the cores whose taken-counter moved within 50 ms. A core that takes it runs XNU's cpu_signal_handler
++// and so leaves SIGPdisabled until reboot: from then on the kernel sends it real IPIs.
++static uint32_t ipiSendAndWait(uint32_t mask) {
++    uint32_t before[8], arrived = 0;
++    for (unsigned i = 0; i < 8; i++) before[i] = armcpu_core_sgi[i];
++    for (unsigned i = 0; i < 8; i++) if (mask & (1u << i)) armcpu_ipi_selftest(static_cast<uint64_t>(i) << 8);
++    IOSleep(50);
++    for (unsigned i = 0; i < 8; i++) if ((mask & (1u << i)) && armcpu_core_sgi[i] != before[i]) arrived |= 1u << i;
++    return arrived;
++}
++
+ static void handleCommand(TerminalSession &s, const char *raw) {
+     while (*raw == ' ' || *raw == '\t') ++raw;
+     if (!*raw) return;
+@@ -581,7 +598,7 @@ static void handleCommand(TerminalSessio
+     if (strEq(raw, "ping")) {
+         s.reply.writeStr("[usb] PONG ruan\r\n");
+     } else if (strEq(raw, "features") || strEq(raw, "help")) {
+-        s.reply.writeStr("FEATURES: ping status bootargs display usb touch battery wifi wifi.log bt bt.log video video.log audio replay screen.snapshot screen.start screen.stop screen.configure reboot.status reboot reboot.fastboot ls cat dmesg fb fb.scan gpu rotate\r\n");
++        s.reply.writeStr("FEATURES: ping status bootargs display usb touch battery wifi wifi.log bt bt.log video video.log audio replay screen.snapshot screen.start screen.stop screen.configure reboot.status reboot reboot.fastboot ls cat dmesg fb fb.scan gpu rotate cpu cpufreq idle sgi.probe ipi\r\n");
+     } else if (strEq(raw, "wifi") || strEq(raw, "wlan")) {
+         if (&ruan_wifi_status_str && ruan_wifi_status_str) {
+             snprintf(buf, sizeof(buf), "[usb] WIFI: %s\r\n", ruan_wifi_status_str());
+@@ -652,6 +669,52 @@ static void handleCommand(TerminalSessio
+         const int rc = !&native_legacy_set_rotate ? -2 : strEq(raw, "rotate") ? 1 : ok ? native_legacy_set_rotate(r, live) : -1;
+         snprintf(buf, sizeof(buf), "[usb] ROTATE: %s now=%u\r\n", why[rc < 0 ? 1 - rc : rc], &native_legacy_rotate ? native_legacy_rotate : 0u);
+         s.reply.writeStr(buf);
++    } else if (strEq(raw, "idle") || strStarts(raw, "idle ")) {
++        // "idle" shows it; "idle N" sets the timer bound of an idle core's WFI in us (0 = spin, as booted; at most 100000)
++        if (!&ruan_idle_wfi_us || !&ruan_idle_wfi_count) {
++            snprintf(buf, sizeof(buf), "[usb] IDLE: not linked\r\n");
++        } else {
++            const char *p = raw + 4;
++            bool ok = false;
++            const uint32_t us = parseUint(p, &ok);
++            const bool bad = !strEq(raw, "idle") && (!ok || us > 100000);
++            if (ok && !bad) ruan_idle_wfi_us = us;
++            const uint64_t *c = ruan_idle_wfi_count;
++            snprintf(buf, sizeof(buf), "[usb] IDLE: %s%s us=%u wfi %llu %llu %llu %llu %llu %llu %llu %llu\r\n", bad ? "bad value (0..100000), still " : "",
++                     ruan_idle_wfi_us ? "wfi" : "spin", ruan_idle_wfi_us, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
++        }
++        s.reply.writeStr(buf);
++    } else if (strEq(raw, "sgi.probe") || strEq(raw, "sgi.probe all")) {
++        // "sgi.probe": ICC_SGI1R self-delivery on this core with IRQs masked; the SGI is acknowledged in the probe, nothing changes.
++        // "sgi.probe all": one IPI to each other started core and which of them took it. Same effect as `ipi N` on each: no way back.
++        if (!&armcpu_sgi_selfprobe || !&armcpu_ipi_selftest || !&armcpu_core_sgi || !&armcpu_smp_step) {
++            snprintf(buf, sizeof(buf), "[usb] SGIPROBE: not linked\r\n");
++        } else if (strEq(raw, "sgi.probe")) {
++            uint64_t o[10] = {};
++            armcpu_sgi_selfprobe(o);
++            snprintf(buf, sizeof(buf), "[usb] SGIPROBE: self mpidr %#llx group1 %#llx group0 %#llx pmr %#llx igrpen1 %#llx sre %#llx ticks %llu\r\n",
++                     o[0], o[1], o[2], o[3], o[4], o[5], o[8]);
++        } else {
++            uint64_t o[10] = {};
++            armcpu_sgi_selfprobe(o);   // only for this core's MPIDR; the thread may move afterwards, then one more core is probed
++            uint32_t mask = 0;
++            for (unsigned i = 0; i < 8; i++) if ((i == 0 || armcpu_smp_step[i] == 7) && i != ((o[0] >> 8) & 7)) mask |= 1u << i;
++            const uint32_t got = ipiSendAndWait(mask);
++            snprintf(buf, sizeof(buf), "[usb] SGIPROBE: from core %u sent %#x arrived %#x lost %#x\r\n", (unsigned)((o[0] >> 8) & 7), mask, got, mask & ~got);
++        }
++        s.reply.writeStr(buf);
++    } else if (strStarts(raw, "ipi ")) {
++        // "ipi N": one IPI to core N. If it arrives, core N has left SIGPdisabled and gets real IPIs from now on (until reboot).
++        const char *p = raw + 4;
++        bool ok = false;
++        const uint32_t n = parseUint(p, &ok);
++        if (!&armcpu_ipi_selftest || !&armcpu_core_sgi || !&armcpu_smp_step) snprintf(buf, sizeof(buf), "[usb] IPI: not linked\r\n");
++        else if (!ok || n > 7 || (n != 0 && armcpu_smp_step[n] != 7)) snprintf(buf, sizeof(buf), "[usb] IPI: usage ipi 0..7 (a started core)\r\n");
++        else {
++            const uint32_t got = ipiSendAndWait(1u << n);
++            snprintf(buf, sizeof(buf), "[usb] IPI: core %u %s sgi=%u\r\n", n, got ? "arrived" : "NOT arrived in 50 ms", armcpu_core_sgi[n]);
++        }
++        s.reply.writeStr(buf);
+     } else if (strEq(raw, "battery") || strEq(raw, "power")) {
+         // g_ruan_battery declared at file scope in extern "C" block above (weak_import)
+         if (&g_ruan_battery) {

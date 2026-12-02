@@ -1,0 +1,258 @@
+GPU PLL programming + USB `gpu.clk` measurement (package/RuanGpuPower.c)
+Tree: UniXNU-ruan-macos. OFF by default: only boot-arg ruan-gpu-mhz=<MHz> writes the PLL.
+Why: POCO X6 (SM7435) runs at 295 MHz when the GPU PLL is left unprogrammed. On ruan `gpu.clk` measured PLL0 L=0x4C
+alpha 0x7555 = 1468 MHz, gfx3d src1 div3 = 734 MHz (measured 734002 kHz): the GMU already sets the clock, so this is NOT
+the bottleneck. Values from MiCode gpucc-parrot.c (reference only, not copied); gpu.clk VERIFIED, ruan-gpu-mhz boost
+(e.g. 940) UNTESTED / EXPERIMENTAL.
+
+--- a/package/RuanGpuPower.c	2026-12-02 17:51:21.932611384 +0530
++++ b/package/RuanGpuPower.c	2026-12-02 17:59:25.499195493 +0530
+@@ -80,6 +80,25 @@
+ #define RCG_ROOT_EN (1u << 1)
+ #define RCG_ROOT_OFF (1u << 31)
+ #define RCG_CFG_MASK 0x371fu              // clk-rcg2.c: SRC_DIV 0-4, SRC_SEL 8-10, MODE 12-13
++// ruan-gpu-mhz (staged/gpu-pll/README.md): gpu_cc_pll0 is a Lucid EVO PLL at GPUCC+0 (gpucc-parrot.c gpu_cc_pll0 .offset 0x0);
++// register layout and bits from clk-alpha-pll.c (MODE 0x0, OPMODE 0x4, L 0x10 [15:0] with CAL_L in [31:16], ALPHA 0x14 16 bits,
++// USER_CTL 0x18; MODE OUTCTRL 0, LATCH_INPUT 14, ACK_LATCH 13, LOCK_DET 31; OPMODE RUN 1). gfx3d RCG CMD 0x9070 / CFG 0x9074,
++// source 1 = PLL0, SRC_DIV 3 = /2 (ios-garnet 3fa923f hakios.adreno710.c L3073-3081, measured on SM7435).
++#define PLL0_MODE 0x0u
++#define PLL0_OPMODE 0x4u
++#define PLL0_L 0x10u
++#define PLL0_ALPHA 0x14u
++#define PLL0_USER_CTL 0x18u
++#define PLL_OUTCTRL (1u << 0)
++#define PLL_ACK_LATCH (1u << 13)
++#define PLL_LATCH_INPUT (1u << 14)
++#define PLL_LOCK_DET (1u << 31)
++#define PLL_OPMODE_RUN 1u
++#define GFX3D_RCG 0x9070u
++#define GFX3D_CFG_PLL0_DIV2 ((1u << 8) | 3u)
++static uint32_t pll_mhz;      // 0 = off (default): today's behaviour, nothing below writes
++static int pll_armed;         // opens the PLL0/gfx3d registers in allowed() only while gpu_pll_apply runs
++static char pll_row[112] = "off (boot-arg ruan-gpu-mhz=<DT MHz>)";
+ // KGSL gen7_reg.h GEN7_GMU_CM3_ITCM_START 0x1b400 / DTCM_START 0x1c400 (dwords from the GPU base): GMU window + 0x5000 /
+ // + 0x9000, 16 KiB each (adreno_gen7_gmu.c gen7_gmu_vma: ITCM at GMU VA 0, DTCM at VA 0x10004000).
+ #define TCM_ITCM_OFF ((uint32_t)(0x1b400u * 4u - (uint32_t)(RUAN_GMU_BASE - RUAN_GPU_BASE)))
+@@ -180,6 +199,7 @@
+ 	if (w == W_GMU) return off >= TCM_ITCM_OFF && off < TCM_DTCM_OFF + TCM_BYTES;   // S2b: ITCM and DTCM only (GMU in reset)
+ 	if (w != GPB_WIN_GPUCC) return 0;
+ 	if (off == GPB_CC_CX_GDSCR || off == GPB_CC_AHB_CLK || off == GPB_CC_SMMU_VOTE_CLK) return 1;
++	if (pll_armed && (off == PLL0_MODE || off == PLL0_L || off == PLL0_ALPHA || off == GFX3D_RCG || off == GFX3D_RCG + 4)) return 1;
+ 	if (off == CC_GMU_RCG || off == CC_GMU_RCG + 4 || off == CC_HUB_RCG || off == CC_HUB_RCG + 4) return 1;
+ 	for (unsigned i = 0; i < 4; i++) if (off == s2a_branch[i]) return 1;
+ 	return 0;
+@@ -896,6 +916,27 @@
+ 	return 1;
+ }
+ 
++// ruan-gpu-mhz=<N>: one of ruan's DT gpu-pwrlevels (ruan-live.dts L16163-16290, speed bin 0) and its RPMh corner. The GMU perf
++// level, the GX/MX vote and gpu_pll_apply then agree; an explicit lower ruan-gpu-corner refuses it (an undervolted GX hangs).
++static const uint16_t gpu_opp[9][2] = {{295, 56}, {345, 64}, {500, 128}, {600, 192}, {650, 224}, {734, 256}, {816, 320}, {875, 384}, {940, 416}};
++static void gpu_mhz_arg(uint32_t *corner)
++{
++	uint32_t mhz = 0, user = 0;
++	if (!PE_parse_boot_argn("ruan-gpu-mhz", &mhz, sizeof mhz) || !mhz) return;
++	for (unsigned i = 0; i < 9; i++) {
++		if (gpu_opp[i][0] != mhz) continue;
++		if (PE_parse_boot_argn("ruan-gpu-corner", &user, sizeof user) && user < gpu_opp[i][1]) {
++			snprintf(pll_row, sizeof pll_row, "refused: ruan-gpu-corner=%u is below %u MHz's corner %u", user, mhz, gpu_opp[i][1]);
++			return;
++		}
++		if (*corner < gpu_opp[i][1]) *corner = gpu_opp[i][1];
++		pll_mhz = mhz;
++		snprintf(pll_row, sizeof pll_row, "armed %u MHz, corner %u", mhz, *corner);
++		return;
++	}
++	snprintf(pll_row, sizeof pll_row, "refused: ruan-gpu-mhz=%u is not a DT level (295 345 500 600 650 734 816 875 940)", mhz);
++}
++
+ static void ruan_build_hfi_tables(uint32_t *perf, uint32_t *bw)
+ {
+ 	memset(perf, 0, 58 * sizeof(uint32_t));
+@@ -953,6 +994,7 @@
+ 			/* ruan-gpu-corner=<RPMh level>: GX corner for the active level (DT gpu-pwrlevels: 0x100 NOM = 734 MHz); iPadOS default since rbu124u */
+ 			uint32_t corner = 256;   /* NOM: 734 MHz; was 64 LOW_SVS 295 MHz */
+ 			PE_parse_boot_argn("ruan-gpu-corner", &corner, sizeof(corner));
++			gpu_mhz_arg(&corner);   // only here: without cmd-db there is no matching rail vote, so the PLL step stays off
+ 			if (res[0].found && res[1].found) (void)ruan_arc_vote(&res[0], &res[1], corner, &gpu_vote);
+ 			if (res[2].found && res[1].found) (void)ruan_arc_vote(&res[2], &res[1], 48, &gmu_vote);
+ 			if (res[6].found) cn0_addr = res[6].address;
+@@ -983,6 +1025,7 @@
+ 	perf[7] = 734000;         /* Level 1: 734 MHz at NOM (ruan-gpu-khz overrides); was 295 MHz */
+ 	/* ruan-gpu-khz=<kHz>: the active level's clock; must match ruan-gpu-corner's DT pwrlevel (734000 with 0x100) */
+ 	{ uint32_t khz = 0; if (PE_parse_boot_argn("ruan-gpu-khz", &khz, sizeof(khz)) && khz >= 295000 && khz <= 940000) perf[7] = khz; }
++	if (pll_mhz) perf[7] = pll_mhz * 1000u;   /* ruan-gpu-mhz wins: the GMU may set the PLL itself from this */
+ 	perf[50] = 0;             /* GMU Level 0: vote off */
+ 	perf[51] = 0;             /* GMU Level 0: 0 kHz */
+ 	perf[52] = gmu_vote;      /* GMU Level 1: active vote */
+@@ -1008,6 +1051,66 @@
+ 	bw[41] = 0x60000008u;     /* ACV active (ACV_APPS = BIT(3)) */
+ }
+ 
++// L/alpha for a PLL rate in kHz (Lucid EVO: F = 19.2 MHz * (L + alpha / 2^16)).
++static void pll_l_alpha(uint32_t pll_khz, uint32_t *l, uint32_t *alpha)
++{
++	*l = pll_khz / 19200u;
++	*alpha = (uint32_t)((uint64_t)(pll_khz % 19200u) * 65536u / 19200u);
++}
++// alpha_pll_lucid_evo_set_rate order (clk-alpha-pll.c L3260-3315): L and alpha, LATCH_INPUT, wait ACK_LATCH, drop LATCH_INPUT,
++// wait LOCK_DET. 0 ok, 1 no latch ack (~200 us), 2 no lock (~10 ms), -1 refused/read error.
++static int pll0_set(uint32_t lval, uint32_t alpha)
++{
++	uint32_t m = 0;
++	if (wr(NULL, GPB_WIN_GPUCC, PLL0_L, lval) || wr(NULL, GPB_WIN_GPUCC, PLL0_ALPHA, alpha) || rd(NULL, GPB_WIN_GPUCC, PLL0_MODE, &m)) return -1;
++	if (wr(NULL, GPB_WIN_GPUCC, PLL0_MODE, m | PLL_LATCH_INPUT)) return -1;
++	const int no_ack = poll_bits(GPB_WIN_GPUCC, PLL0_MODE, PLL_ACK_LATCH, PLL_ACK_LATCH, 200, &m) != 0;
++	(void)wr(NULL, GPB_WIN_GPUCC, PLL0_MODE, m & ~PLL_LATCH_INPUT);
++	if (no_ack) return 1;
++	return poll_bits(GPB_WIN_GPUCC, PLL0_MODE, PLL_LOCK_DET, PLL_LOCK_DET, 10000, &m) ? 2 : 0;
++}
++// Once per boot, with GX on (the rail vote for pll_mhz went out with the perf table before GX on). Touches nothing unless PLL0
++// runs and locked; on a missing ack or lock the old L/alpha go back. The result row is what `gpu.clk` prints.
++static void gpu_pll_apply(void)
++{
++	static int done;
++	if (!pll_mhz || done) return;
++	done = 1;
++	uint32_t mode = 0, op = 0, l0 = 0, a0 = 0, l = 0, a = 0, cfg = 0;
++	if (rd(NULL, GPB_WIN_GPUCC, PLL0_MODE, &mode) || rd(NULL, GPB_WIN_GPUCC, PLL0_OPMODE, &op) ||
++	    rd(NULL, GPB_WIN_GPUCC, PLL0_L, &l0) || rd(NULL, GPB_WIN_GPUCC, PLL0_ALPHA, &a0) || rd(NULL, GPB_WIN_GPUCC, GFX3D_RCG + 4, &cfg)) {
++		strlcpy(pll_row, "PLL0 read failed, untouched", sizeof pll_row);
++		goto out;
++	}
++	if (!(op & PLL_OPMODE_RUN) || !(mode & PLL_OUTCTRL) || !(mode & PLL_LOCK_DET)) {
++		snprintf(pll_row, sizeof pll_row, "PLL0 not running (mode %08x opmode %x), untouched", mode, op);
++		goto out;
++	}
++	// Already within 0.5 % at the core (GMU or boot loader, whatever divider): leave the GMU's PLL alone.
++	const uint32_t pll_khz = (uint32_t)(((uint64_t)(l0 & 0xffffu) * 65536u + (a0 & 0xffffu)) * 19200u / 65536u), div = cfg & 0x1fu;
++	const uint32_t core_khz = div ? (uint32_t)((uint64_t)pll_khz * 2u / (div + 1u)) : pll_khz;
++	if (((cfg >> 8) & 7u) == 1u && core_khz + pll_mhz * 5u >= pll_mhz * 1000u && core_khz <= pll_mhz * 1005u) {
++		snprintf(pll_row, sizeof pll_row, "core already %u kHz for %u MHz (GMU or boot), untouched", core_khz, pll_mhz);
++		goto out;
++	}
++	pll_l_alpha(pll_mhz * 2000u, &l, &a);   // the 3D root is PLL0 / 2
++	pll_armed = 1;
++	uint32_t cmd = 0, before = 0, after = 0, old = 0;
++	unsigned valid = 0;
++	int rc = rcg_set(GFX3D_RCG, GFX3D_CFG_PLL0_DIV2, &cmd, &before, &after, &valid, &old);
++	if (rc) snprintf(pll_row, sizeof pll_row, "gfx3d RCG rc %d (cfg %08x>%08x), PLL0 untouched", rc, before, after);
++	else if ((rc = pll0_set((l0 & ~0xffffu) | l, a)) != 0) {
++		const int back = pll0_set(l0, a0);
++		snprintf(pll_row, sizeof pll_row, "%u MHz FAILED rc %d (l %x a %x), restored l %x a %x rc %d", pll_mhz, rc, l, a, l0, a0, back);
++	} else {
++		(void)rd(NULL, GPB_WIN_GPUCC, PLL0_MODE, &mode);
++		snprintf(pll_row, sizeof pll_row, "set %u MHz: l %x>%x alpha %x>%x mode %08x", pll_mhz, l0 & 0xffffu, l, a0 & 0xffffu, a, mode);
++	}
++	pll_armed = 0;
++out:
++	result_line(pll_row);
++}
++
+ static void s3_gx_on(struct ruan_gpu_s3_gx *gx, struct ruan_gpu_s2c *c, const struct ruan_gpu_s2b *b)
+ {
+ 	if (gx->gx_on) return;
+@@ -1027,6 +1130,7 @@
+ 		(void)rd(NULL, GPB_WIN_GPU, RUAN_RBBM_STATUS * 4u, &gx->rbbm_status);
+ 		(void)rd(NULL, GPB_WIN_GPU, RUAN_RBBM_INT_0_STATUS * 4u, &gx->rbbm_int_0);
+ 		(void)rd(NULL, GPB_WIN_GPU, RUAN_RBBM_GBIF_HALT * 4u, &gx->rbbm_gbif_halt);
++		gpu_pll_apply();
+ 		return;
+ 	}
+ 	__builtin_memset(gx, 0, sizeof *gx);
+@@ -1158,6 +1262,7 @@
+ 	(void)rd(NULL, GPB_WIN_GPU, RUAN_RBBM_STATUS * 4u, &gx->rbbm_status);
+ 	(void)rd(NULL, GPB_WIN_GPU, RUAN_RBBM_INT_0_STATUS * 4u, &gx->rbbm_int_0);
+ 	(void)rd(NULL, GPB_WIN_GPU, RUAN_RBBM_GBIF_HALT * 4u, &gx->rbbm_gbif_halt);
++	gpu_pll_apply();
+ }
+ 
+ struct ruan_gpu_s3_hw {
+@@ -2441,3 +2546,65 @@
+ 	}
+ 	if (mode) (void)ruan_gpu_run(mode, NULL, NULL);
+ }
++
++// USB `gpu.clk`: PLL0 and gfx3d RCG as programmed, plus the measured 3D core clock through the parrot debug muxes
++// (debugcc-parrot.c: GCC mux 0x72000 [9:0] = 0x16E gpu_cc_debug_mux, post-div 0x72004, CBCR 0x72008, XO/4 CBCR 0x7200C,
++// counter ctl 0x72038 / status 0x7203C; GPUCC mux 0x9564 [7:0] = 0x0E gx_gfx3d, post-div 0x9270, CBCR 0x9274) and the counter
++// sequence of clk-debug.c run_measurement. Own mappings and raw accesses (no rd/wr trace from inside the USB handler); every
++// debug register is put back. GPUCC is read only when gcc_gpu_cfg_ahb_clk runs (else the read would hang the bus).
++#define R32(b, o) (*(volatile uint32_t *)((b) + (o)))
++#define W32(b, o, v) do {R32(b, o) = (v); __asm__ volatile("dsb sy" ::: "memory");} while (0)
++static uint32_t dbg_count(vm_offset_t d, uint32_t ticks)
++{
++	uint32_t v = R32(d, 0x38) & ~((1u << 20) | (1u << 21));
++	W32(d, 0x38, v);
++	W32(d, 0x38, v | (1u << 21));   // CLR_CNT
++	delay(1);
++	v = (v & ~0xfffffu) | ticks;
++	W32(d, 0x38, v);
++	W32(d, 0x38, v | (1u << 20));   // CNT_EN
++	uint32_t st = 0;
++	for (unsigned i = 0; i < 100000u && !((st = R32(d, 0x3c)) & (1u << 25)); i++) delay(1);
++	W32(d, 0x38, v);
++	return (st & (1u << 25)) ? st & 0x1ffffffu : 0;
++}
++void ruan_gpu_clk_report(char *out, unsigned size)
++{
++	const vm_offset_t g = ml_io_map_unmappable((vm_offset_t)GPB_GCC_GPU_PAGE, 0x1000, 7);
++	const vm_offset_t d = ml_io_map_unmappable((vm_offset_t)(GPB_GCC_BASE + 0x72000u), 0x1000, 7);
++	const vm_offset_t c = ml_io_map_unmappable((vm_offset_t)GPB_GPUCC_BASE, (vm_size_t)GPB_GPUCC_SIZE, 7);
++	if (!g || !d || !c) snprintf(out, size, "map failed; pll: %s", pll_row);
++	else if (!(R32(g, GPB_GCC_GPU_CFG_AHB) & GPB_CBCR_ENABLE)) snprintf(out, size, "GPUCC not clocked (gcc_gpu_cfg_ahb off), nothing read; pll: %s", pll_row);
++	else {
++		const uint32_t mode = R32(c, PLL0_MODE), op = R32(c, PLL0_OPMODE), l = R32(c, PLL0_L), a = R32(c, PLL0_ALPHA), u = R32(c, PLL0_USER_CTL);
++		const uint32_t cmd = R32(c, GFX3D_RCG), cfg = R32(c, GFX3D_RCG + 4), gx = R32(c, GPB_CC_GX_GDSCR);
++		const uint32_t pll_khz = (uint32_t)(((uint64_t)(l & 0xffffu) * 65536u + (a & 0xffffu)) * 19200u / 65536u);
++		const uint32_t div = cfg & 0x1fu, core_khz = div ? (uint32_t)((uint64_t)pll_khz * 2u / (div + 1u)) : pll_khz;   // RCG half-divider
++		uint32_t meas_khz = 0;
++		const char *meas = "gx off, not measured";
++		if (gx & GPB_GDSC_PWR_ON) {
++			const uint32_t cm = R32(c, 0x9564), cp = R32(c, 0x9270), cc = R32(c, 0x9274);
++			const uint32_t gm = R32(d, 0x0), gp = R32(d, 0x4), gc = R32(d, 0x8), x4 = R32(d, 0xc);
++			W32(c, 0x9564, (cm & ~0xffu) | 0x0eu);
++			W32(c, 0x9270, (cp & ~0xfu) | 1u);   // /2
++			W32(c, 0x9274, cc | 1u);
++			W32(d, 0x0, (gm & ~0x3ffu) | 0x16eu);
++			W32(d, 0x4, (gp & ~0xfu) | 1u);      // /2
++			W32(d, 0x8, gc | 1u);
++			W32(d, 0xc, x4 | 1u);
++			const uint32_t n1 = dbg_count(d, 0x1000u), n27 = dbg_count(d, 0x20000u);
++			W32(d, 0xc, x4); W32(d, 0x8, gc); W32(d, 0x4, gp); W32(d, 0x0, gm);
++			W32(c, 0x9274, cc); W32(c, 0x9270, cp); W32(c, 0x9564, cm);
++			if (!n27) meas = "counter timed out";
++			else if (n27 == n1) meas = "clock off (1 ms and 27 ms counts equal)";
++			else {meas_khz = (uint32_t)(((uint64_t)n27 * 10u + 15u) * 4800000u / (0x20000u * 10u + 35u) * 4u / 1000u); meas = "measured";}
++		}
++		snprintf(out, size, "pll0 mode %08x opmode %x user %08x l %#x alpha %#x = %u kHz; gfx3d cmd %08x cfg %08x (src %u div %u) => %u kHz; "
++		    "gx %08x %s %u kHz; pll: %s", mode, op, u, l, a, pll_khz, cmd, cfg, (cfg >> 8) & 7u, div, core_khz, gx, meas, meas_khz, pll_row);
++	}
++	if (c) ml_io_unmap(c, (vm_size_t)GPB_GPUCC_SIZE);
++	if (d) ml_io_unmap(d, 0x1000);
++	if (g) ml_io_unmap(g, 0x1000);
++}
++#undef W32
++#undef R32
+--- a/package/UsbDebugCdc.cpp	2026-12-02 17:51:21.932733804 +0530
++++ b/package/UsbDebugCdc.cpp	2026-12-02 17:51:28.736729715 +0530
+@@ -13,6 +13,7 @@
+ extern "C" volatile uint32_t native_ufs_dpu_smmu[24] __attribute__((weak_import));
+ extern "C" volatile uint32_t native_ufs_dpu_check[8] __attribute__((weak_import));
+ extern "C" void ruan_cpufreq_report(char *, unsigned) __attribute__((weak_import));
++extern "C" void ruan_gpu_clk_report(char *, unsigned) __attribute__((weak_import));   // RuanGpuPower.c: PLL0/gfx3d regs + debug-mux measure
+ // ArmCpu.cpp secondary bring-up evidence (smp=1), per logical core; USB `cpu` prints it before the stats rows. Steps: 1 nub,
+ // 2 registered, 3 start thread, 4 PSCI CPU_ON issued, 5 initCPU on the new core, 6 GIC redistributor ready, 7 running.
+ // fail: 1 MPIDR mismatch, 2 redistributor, 3 remote redistributor (smp-gic=1), 4 ml_processor_register.
+@@ -1029,6 +1030,11 @@
+         if (&ruan_cpufreq_report) ruan_cpufreq_report(row, sizeof(row));
+         snprintf(buf, sizeof(buf), "[usb] CPUFREQ: %s\r\n", row);
+         s.reply.writeStr(buf);
++    } else if (strEq(raw, "gpu.clk")) {
++        char row[400] = "not linked";
++        if (&ruan_gpu_clk_report) ruan_gpu_clk_report(row, sizeof(row));
++        snprintf(buf, sizeof(buf), "[usb] GPUCLK: %s\r\n", row);
++        s.reply.writeStr(buf);
+     } else if (strEq(raw, "dpu.flip")) {
+         // Step b (docs/research/dpu-scanout-sm7435.md): point VIG0 at our own buffer (colour bars, below 4 GiB, contiguous) for
+         // 3 s, then back to the boot buffer. Shows whether the display can scan out a buffer we own without a copy.

@@ -1,0 +1,18 @@
+CPU idle 5/5 (+ rotation UI): default boot-args compiled into the kernel
+Tree: UniXNU-ruan-macos. NOTE: this is a diff OF a patch file (patches/xnu-12377/ruan-default-bootargs.patch); apply with
+patch -p1 in the tree root, then rebuild xnu.
+Adds: ruan-idle-wfi-us=10000 (WFI bound 10 ms), armcpu-self-ipi=1 (wake via self-IPI/SGI), fb-rotate-ui=1 (Settings rotation
+plumbing; requestProbe only records the value, WindowServer does the rotation).
+Verified: k27+ boots with these defaults, 2026-12-02. Status: VERIFIED.
+
+--- a/patches/xnu-12377/ruan-default-bootargs.patch
++++ b/patches/xnu-12377/ruan-default-bootargs.patch
+@@ -12,7 +12,7 @@
+ + * (kern.bootargs), and static_if_init parses the loader's line by itself (kperf-static-if-builtin-args.patch), so those stay there.
+ + * Once this is in, the same arguments can be dropped from board.toml's kernel_args (~250 bytes). */
+ +static char ruan_default_boot_args[] =
+-+    "ruan-usbdbg=1 ruan-usbdbg-reboot=1 ruan-ramoops=1 ruan-gpu=18 ruan-adreno=1 fb-wc=1 touch-pointer=1 ruan_touch=1 "
+++    "ruan-idle-wfi-us=10000 armcpu-self-ipi=1 fb-rotate-ui=1 ruan-usbdbg=1 ruan-usbdbg-reboot=1 ruan-ramoops=1 ruan-gpu=18 ruan-adreno=1 fb-wc=1 touch-pointer=1 ruan_touch=1 "
+ +    "offline-hid-input=1 offline-hid-home=1 ruan-no-darwinbg=1 ruan-wc-dram=0x80000000 vsync=60 "
+ +    "offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-phase=4 offline-legacy-gop=1 offline-legacy-pm=1 "
+ +    "offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1";

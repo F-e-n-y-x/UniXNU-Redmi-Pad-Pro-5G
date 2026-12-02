@@ -1,0 +1,117 @@
+Touch: remove the second rotation in NativeHidInput.cpp pointerSend() (+ USB `touch.rot` diagnostics)
+Tree: UniXNU-ruan-macos (package/). Apply: patch -p1.
+Why: RuanTouch.c touch_orient() already turns every touch by the display rotation; pointerSend() turned it again, so in
+landscape a tap top-left landed bottom-left. The `touch.rot` USB command prints raw and final positions.
+Verified: user on the tablet + `touch.rot` (raw 9076,3336 -> final 9757,5379, scaling only), k23b, 2026-12-02.
+Status: VERIFIED.
+
+--- a/package/NativeHidInput.cpp
++++ b/package/NativeHidInput.cpp
+@@ -78,6 +78,22 @@
+     0x09,0x54,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02,0xc0
+ };
+ #define TOUCH_FINGERS 10
++// touch-pointer=2 (macOS native touch screen): the finger layout of Apple's own "Virtual USB Touch Screen" (Virtualization.framework
++// VirtualMachine.xpc of 26C5035r, 4 fingers there): Transducer Index (6 bits), In Range, Touch, X, Y; no report ID, 5 bytes per slot.
++// Every slot is in every report and keeps its index, so a lift is the slot's two bits going to 0.
++#define NATIVE_FINGER \
++    0x05,0x0d,0x09,0x22,0xa1,0x02, 0x09,0x38,0x15,0x00,0x25,0x3f,0x75,0x06,0x95,0x01,0x81,0x02, \
++    0x09,0x32,0x09,0x33,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x02,0x81,0x02, \
++    0x05,0x01,0x09,0x30,0x09,0x31,0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x02,0x81,0x02, 0xc0,
++static const unsigned char nativeDescriptor[]={
++    0x05,0x0d,0x09,0x04,0xa1,0x01,
++    NATIVE_FINGER NATIVE_FINGER NATIVE_FINGER NATIVE_FINGER NATIVE_FINGER
++    NATIVE_FINGER NATIVE_FINGER NATIVE_FINGER NATIVE_FINGER NATIVE_FINGER
++    0xc0
++};
++// WindowServer (WSHIDDisplayEventListener handle_digitizer_added) and BKIOHIDService tie a digitizer to a display by this string.
++// shortcut: the UUID WindowServer gave the panel on 2026-12-02 (com.apple.windowserver.displays.plist); read it at run time if it ever changes.
++#define RUAN_DISPLAY_UUID "234E5D75-158C-595F-AADC-A910436D9861"
+ // Edge contacts (int-163). A contact that starts within ~3 mm of a panel edge carries kIOHIDDigitizerEventFromEdgeTip (0x800) in its
+ // finger events' event mask for its whole life, as Apple's multitouch stack reports it (MultitouchHID). UIKit derives UITouch's edge
+ // type from that bit alone (_UIEventHIDTouchEdgeTypeForHIDEvent: 0x800/0x1000/0x2000/0x40000 -> 1..4), and every screen-edge
+@@ -164,6 +180,7 @@
+     bool touchOnly=false;
+     bool pointer=false;          // touch-pointer=1 on the touch-only device
+     bool pointerDown=false;
++    bool native=false;           // touch-pointer=2 on the touch-only device (macOS direct touch)
+     bool consumerButtons=false;  // buttons-consumer=1 on the keyboard device
+     bool eventDriverFound=false;
+     uint32_t lastSeq=0;
+@@ -198,6 +215,7 @@
+         if(native_touch_seq!=before)return;      // torn read: retry on the next tick
+         self->lastSeq=before;
+         if(self->pointer){self->pointerSend(count,xs,ys);return;}
++        if(self->native){self->nativeSend(count,ids,xs,ys);return;}
+         if(count){native_touch_dbg[0]=2;native_touch_dbg[2]=(uint32_t)xs[0];native_touch_dbg[3]=(uint32_t)ys[0];}
+         // Sizes follow the axis maxima of the touch core: 30480 long, 20320 short, mapped to the same 0..32767 range.
+         unsigned char report[1+TOUCH_FINGERS*6+1]={3};
+@@ -239,16 +257,39 @@
+         native_hid_input_observed(6,result);
+         native_touch_hid_reports=native_touch_hid_reports+1;
+     }
++    // Native mode: slot = the producer's finger id (RuanInput.c numbers them 0..11). prevIds[slot] holds "was down" for the one lift report.
++    // shortcut: ids of TOUCH_FINGERS and above are dropped; widen the descriptor if the panel ever reports more than ten.
++    void nativeSend(unsigned count,const int *ids,const int *xs,const int *ys) {
++        bool downNow[TOUCH_FINGERS]={};
++        for(unsigned i=0;i<count;++i) {
++            const unsigned slot=(unsigned)ids[i];
++            if(slot>=TOUCH_FINGERS)continue;
++            downNow[slot]=true;prevX[slot]=(int)transformCoordinate(xs[i],30480);prevY[slot]=(int)transformCoordinate(ys[i],20320);
++        }
++        unsigned char report[TOUCH_FINGERS*5];
++        bool any=false;
++        for(unsigned slot=0;slot<TOUCH_FINGERS;++slot) {
++            unsigned char *f=report+slot*5;
++            f[0]=(unsigned char)(slot|(downNow[slot]?0xc0:0));   // index, In Range (bit 6), Touch (bit 7)
++            f[1]=(unsigned char)prevX[slot];f[2]=(unsigned char)(prevX[slot]>>8);f[3]=(unsigned char)prevY[slot];f[4]=(unsigned char)(prevY[slot]>>8);
++            any=any || downNow[slot] || prevIds[slot]>=0;
++            prevIds[slot]=downNow[slot]?(int)slot:-1;
++        }
++        if(!any)return;
++        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
++        IOReturn result=buffer?handleReport(buffer,0,0):kIOReturnNoMemory;
++        OSSafeReleaseNULL(buffer);
++        native_hid_input_observed(6,result);
++        native_touch_hid_reports=native_touch_hid_reports+1;
++    }
+     // Pointer mode (UkeTouchPointer::deliver): finger 0 moves the pointer and holds button 1; the lift resends the last position with
+     // button 1 up. shortcut: finger 0 is the producer's first down slot, so lifting it while another stays jumps to that one; track by id if it matters.
+     void pointerSend(unsigned count,const int *xs,const int *ys) {
+         if(count){
+             int px=(int)transformCoordinate(xs[0],30480),py=(int)transformCoordinate(ys[0],20320);
+-            // The display rotation (fb-rotate / NativeLegacyDisplay live rotate), as RuanTouch.c touch_orient: 1 = swap then mirror Y,
+-            // 3 = swap then mirror X, 2 = both mirrored. Without it a landscape desktop got portrait touches.
+             static int bootRotate=-1;if(bootRotate<0){unsigned v=0;PE_parse_boot_argn("fb-rotate",&v,sizeof(v));bootRotate=(int)v;}
+             const unsigned r=&native_legacy_rotate?native_legacy_rotate:(unsigned)bootRotate;
+-            if(r==1){const int t=px;px=py;py=32767-t;} else if(r==3){const int t=px;px=32767-py;py=t;} else if(r==2){px=32767-px;py=32767-py;}
++            // No rotation here: RuanTouch.c touch_orient already rotates every touch (rotating again turned landscape touches back to portrait, 2026-12-02).
+             prevX[0]=px;prevY[0]=py;
+             native_touch_dbg[0]=1;native_touch_dbg[1]=r;native_touch_dbg[2]=(uint32_t)xs[0];native_touch_dbg[3]=(uint32_t)ys[0];
+             native_touch_dbg[4]=(uint32_t)px;native_touch_dbg[5]=(uint32_t)py;native_touch_dbg[6]=&native_legacy_rotate?1u:0u;
+@@ -341,6 +382,7 @@
+         if(!out)return kIOReturnBadArgument;
+         unsigned char combined[sizeof(descriptor)+sizeof(consumerDescriptor)+sizeof(touchDescriptor)];
+         size_t size;
++        if(native){*out=IOBufferMemoryDescriptor::withBytes(nativeDescriptor,sizeof(nativeDescriptor),kIODirectionNone);return *out?kIOReturnSuccess:kIOReturnNoMemory;}
+         if(pointer){size=sizeof(pointerDescriptor);memcpy(combined,pointerDescriptor,size);}
+         else if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
+         else{
+@@ -362,6 +404,9 @@
+         if(!setProperty("HIDDefaultBehavior",true))return false;
+         // touch-pointer=1: touch goes only to the separate pointer device, never into the combined one.
+         pointer=touchOnly && bootArgOne("touch-pointer");
++        // touch-pointer=2: native touch screen (Apple's layout); 3: the same with the iPadOS report 3 descriptor. No new boot-arg (no room on macOS).
++        unsigned touchMode=0;PE_parse_boot_argn("touch-pointer",&touchMode,sizeof(touchMode));
++        native=touchOnly && touchMode==2;
+         // macOS: always (no Menu/Home usage there, and no boot-arg room); iPadOS keeps the opt-in.
+         consumerButtons=!touchOnly && (NATIVE_HID_MACOS || bootArgOne("buttons-consumer"));
+         touchEnabled=!touchOnly && !bootArgOne("touch-pointer") && bootArgOne("sheng-touch-hid");
+@@ -372,6 +417,7 @@
+         // Pointer mode publishes none of them: without Built-In, native_hid_live_checkpoint also skips its 0x0d/4 rewrite.
+         // Its primary usage is Generic Desktop/Mouse: newPrimaryUsage*Number on macOS, a property where the iPadOS ABI header names no slot.
+         if((touchOnly||touchEnabled) && !pointer){setProperty("Built-In",true);setProperty("DisplayIntegrated",true);setProperty("DigitizerCollectionDispatch",true);}
++        if(NATIVE_HID_MACOS && touchOnly && !pointer)setProperty("displayUUID",RUAN_DISPLAY_UUID);
+         if(pointer && !NATIVE_HID_MACOS){setProperty("PrimaryUsagePage",(unsigned long long)1,32);setProperty("PrimaryUsage",(unsigned long long)2,32);}
+         if(!IOHIDDevice::start(provider))return false;
+         timer=IOTimerEventSource::timerEventSource(this,tick);

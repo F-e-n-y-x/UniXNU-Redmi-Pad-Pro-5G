@@ -1,0 +1,63 @@
+EXPERIMENTAL / UNTESTED: fb-rates=<hz> (second mode with another refresh rate so Settings shows a refresh-rate menu)
+Tree: UniXNU-macos (drivers/GopFramebuffer/). Off by default. Note: a real "external" key on the framebuffer node loses the
+main display; built-in vs external is decided by SLSDisplayStatusQuery(id,5), not IODisplayIsBuiltIn.
+
+--- a/drivers/GopFramebuffer/NativeLegacyDisplay.cpp	2026-12-02 18:03:29.094150786 +0530
++++ b/drivers/GopFramebuffer/NativeLegacyDisplay.cpp	2026-12-02 18:03:29.156895706 +0530
+@@ -641,6 +641,11 @@
+         // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
+         unsigned hz=native_legacy_refresh_hz();
+         if(primary && hz>=60 && hz<=240)native_legacy_set_refresh_properties(this);   // >=60: at exactly 60 nothing was published, so no vsync clients (fork lss717 b09da59)
++        // fb-external=2 (test only): the IOMFB "external" key on this node. IOMobileFramebuffer.framework reads it with no recursion
++        // (isServicingExternal 0x1b5ed843c) and iomfb_match_callback (0x1b5ee1dac) then stops treating the node as the internal,
++        // main display: expect the 11-27 text-console boot. Set before registration, as clients match on it at once.
++        unsigned external=0;PE_parse_boot_argn("fb-external",&external,sizeof(external));
++        if(primary && external==2)setProperty("external",kOSBooleanTrue);
+         IOService::registerService(options);native_legacy_registration_observed(this);
+     }
+     bool isMainDisplay() override {return primary;}
+@@ -1233,6 +1238,13 @@
+         word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);
+         word(68,(uint32_t)((uint64_t)hTotal*vTotal*hz));
+         OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
++        // fb-rates=<hz>: a second timing element, same size at another rate. MonitorPanel offers Refresh Rate only when two modes'
++        // rates differ (-[MPDisplay refreshModes] sets hasMultipleRates, ivar +247). shortcut: the vsync tick keeps the boot rate
++        // whichever timing is picked; make it follow setDigitalOutMode once the menu shows up.
++        unsigned altHz=0;PE_parse_boot_argn("fb-rates",&altHz,sizeof(altHz));if(altHz==hz || altHz>240)altHz=0;
++        OSObject *altTiming=nullptr;
++        if(altHz){word(56,altHz<<16);word(68,(uint32_t)((uint64_t)hTotal*vTotal*altHz));altTiming=native_legacy_ioav_timing(timingData,2,4);}
++        OSArray *altColors=altTiming?OSArray::withCapacity(1):nullptr;
+         OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
+         OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
+         OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);
+@@ -1248,6 +1260,13 @@
+             ident(color,kDisplayColorID);ident(timing,kDisplayTimingID);
+             if(!colors->setObject(color) || !timingColors->setObject(color) || !timings->setObject(timing))break;
+             native_legacy_ioav_timing_colors(timing,timingColors);
++            if(altHz) {
++                // Scored below the native timing so the boot mode stays the native one.
++                if(!altTiming || !altColors)break;
++                ident(altTiming,kDisplayTimingID+1);uint32_t score=kDisplayTimingID-1;memcpy(reinterpret_cast<uint8_t *>(altTiming)+kIOAVElementScore,&score,4);
++                if(!altColors->setObject(color) || !timings->setObject(altTiming))break;
++                native_legacy_ioav_timing_colors(altTiming,altColors);
++            }
+             if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0x5250) || !putNumber(product,"SerialNumber",width<<16|height) ||
+                !putString(product,"ProductName","UniXNU Display"))break;
+             if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||
+@@ -1276,6 +1295,7 @@
+         OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);
+         OSSafeReleaseNULL(transport);OSSafeReleaseNULL(source);OSSafeReleaseNULL(scaling);OSSafeReleaseNULL(colors);
+         OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing);
++        OSSafeReleaseNULL(altTiming);OSSafeReleaseNULL(altColors);
+         return done;
+     }
+     // The display's container identifier, as macOS ties a touch screen to its display: WindowServer (WSHIDDisplayEventListener) takes
+@@ -1403,7 +1423,7 @@
+     // above; the active size stays the GOP mode the backend scans out.
+     uint32_t colorRemapMode=6;   // what the family's get_color_remap_mode answers before any change
+     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
+-        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
++        if(colorID!=kDisplayColorID || (timingID!=kDisplayTimingID && timingID!=kDisplayTimingID+1))return kIOReturnBadArgument;
+         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+         setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
+         return kIOReturnSuccess;
